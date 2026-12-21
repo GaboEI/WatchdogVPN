@@ -1615,6 +1615,30 @@ class L2ParserTests(unittest.TestCase):
         status, _ = classify_os_release(phase, CASES[4])
         self.assertEqual(status, "available")
 
+    def test_rocky_9_9_os_release_matches_the_existing_rocky_9_target(self) -> None:
+        rocky = next(case for case in CASES if case["target"] == "rocky_9")
+        phase = {
+            "runtime_status": "executed",
+            "returncode": 0,
+            "stdout": (
+                'NAME="Rocky Linux"\n'
+                'VERSION="9.9 (Blue Onyx)"\n'
+                'ID="rocky"\n'
+                'VERSION_ID="9.9"\n'
+            ),
+            "stderr": "",
+        }
+        status, reason = classify_os_release(phase, rocky)
+        self.assertEqual((status, reason), ("available", "os-release identity matched"))
+        later = dict(
+            phase,
+            stdout=phase["stdout"].replace('VERSION_ID="9.9"', 'VERSION_ID="9.10"'),
+        )
+        self.assertEqual(
+            classify_os_release(later, rocky),
+            ("malformed_response", "VERSION_ID mismatch"),
+        )
+
     def test_rolling_target_without_release_entry_is_available(self) -> None:
         phase = {"runtime_status": "executed", "returncode": 0, "stdout": "ID=arch\n", "stderr": ""}
         status, _ = classify_os_release(phase, CASES[6])

@@ -4814,7 +4814,8 @@
         "9.5",
         "9.6",
         "9.7",
-        "9.8"
+        "9.8",
+        "9.9"
       ],
       "policy_state": "admitted",
       "vendor_maintained": true,

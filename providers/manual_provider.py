@@ -180,6 +180,12 @@ class ManualProvider(BaseProvider):
                 return [profile]
             return self._require_profiles(parse_singbox_json(content), "sing-box JSON")
 
+        if self._looks_like_json_array(content):
+            # A root JSON array is the Xray structured form (Task 23.7.6.3).
+            # Route it explicitly to the shared structured parser; root arrays
+            # of any other shape are rejected there.
+            return self._require_profiles(parse_singbox_json(content), "Xray JSON array")
+
         if self._looks_like_hysteria2_yaml(content):
             return [parse_hysteria2_yaml(content)]
 
@@ -225,6 +231,14 @@ class ManualProvider(BaseProvider):
         if all("://" in line for line in lines):
             return lines
         return []
+
+    def _looks_like_json_array(self, content: str) -> bool:
+        if not content.lstrip().startswith("["):
+            return False
+        try:
+            return isinstance(json.loads(content), list)
+        except json.JSONDecodeError:
+            return False
 
     def _looks_like_openvpn(self, content: str) -> bool:
         lines = [line.strip().lower() for line in content.splitlines()]

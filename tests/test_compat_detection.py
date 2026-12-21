@@ -351,6 +351,22 @@ class DistributionResolutionTests(unittest.TestCase):
                 report = detection.evaluate(manifest, distro, ready_core(manifest, distro), present_protocols(manifest), now=datetime(2026, 7, 26))
                 self.assertEqual(report.support_classification, "unsupported")
 
+    def test_rocky_9_9_resolves_to_the_existing_rocky_9_release(self) -> None:
+        manifest = product_manifest()
+        rocky_9_9 = facts(manifest, "ID=rocky\nVERSION_ID=9.9\n")
+        self.assertEqual(rocky_9_9.resolved_distribution, "rocky")
+        self.assertEqual(rocky_9_9.resolved_release, "rocky_9")
+        report = detection.evaluate(
+            manifest,
+            rocky_9_9,
+            ready_core(manifest, rocky_9_9),
+            present_protocols(manifest),
+            now=datetime(2026, 11, 22),
+        )
+        self.assertEqual(report.support_classification, "certified")
+        unknown = facts(manifest, "ID=rocky\nVERSION_ID=9.10\n")
+        self.assertEqual(unknown.resolution_status, "release_unknown")
+
     def test_stable_release_identity_allows_single_exact_anchor(self) -> None:
         manifest = product_manifest()
         by_version = facts(manifest, "ID=ubuntu\nVERSION_ID=24.04\n")
