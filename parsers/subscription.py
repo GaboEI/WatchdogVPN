@@ -21,6 +21,7 @@ from parsers.singbox_json import (
     parse_singbox_json,
     parse_singbox_json_detailed,
 )
+from parsers.sip008 import parse_sip008_json_detailed
 from parsers.uri import SUPPORTED_SCHEMES, ParseError, parse_uri
 
 DEFAULT_SUBSCRIPTION_USER_AGENT = (
@@ -72,6 +73,7 @@ class SubscriptionFormat(str, Enum):
     CLASH_YAML = "clash_yaml"
     SINGBOX_JSON = "singbox_json"
     XRAY_JSON = "xray_json"
+    SIP008_JSON = "sip008_json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -512,6 +514,36 @@ def _match_xray_json(
     )
 
 
+def _match_sip008_json(
+    payload: Any | None, json_error: str | None
+) -> FormatMatch | FormatCheck:
+    if json_error is not None:
+        return FormatCheck(SubscriptionFormat.SIP008_JSON, json_error)
+    if not isinstance(payload, dict):
+        return FormatCheck(SubscriptionFormat.SIP008_JSON, "root is not a JSON object")
+    version = payload.get("version")
+    if not isinstance(version, int) or isinstance(version, bool):
+        return FormatCheck(
+            SubscriptionFormat.SIP008_JSON,
+            "root version is not an integer",
+        )
+    servers = payload.get("servers")
+    if not isinstance(servers, list):
+        return FormatCheck(
+            SubscriptionFormat.SIP008_JSON,
+            "root servers is not an array",
+        )
+    return FormatMatch(
+        SubscriptionFormat.SIP008_JSON,
+        "root object carrying an integer version and a servers array",
+        {
+            "root": "object",
+            "version": version,
+            "servers": len(servers),
+        },
+    )
+
+
 _HTML_REJECTION_REASON = "not evaluated: the payload is an HTML document"
 
 
@@ -536,6 +568,7 @@ def classify_subscription_text(text: str) -> SubscriptionClassification:
         _match_clash_yaml(text),
         _match_singbox_json(payload, json_error),
         _match_xray_json(payload, json_error),
+        _match_sip008_json(payload, json_error),
     ]
     matches = tuple(result for result in results if isinstance(result, FormatMatch))
     if len(matches) == 1:
@@ -611,6 +644,8 @@ def _extract_profiles(
         # form (outbounds and endpoints) and the Xray object and root-array
         # forms are all read by ``parse_singbox_json_detailed``.
         return parse_singbox_json_detailed(text)
+    if format is SubscriptionFormat.SIP008_JSON:
+        return parse_sip008_json_detailed(text)
     raise ParseError(f"no extractor for subscription format: {format.value}")
 
 

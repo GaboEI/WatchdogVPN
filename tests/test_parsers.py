@@ -1145,6 +1145,19 @@ class SubscriptionClassificationTests(unittest.TestCase):
             ]
         }
     )
+    SIP008_JSON = json.dumps(
+        {
+            "version": 1,
+            "servers": [
+                {
+                    "server": "ss.example.com",
+                    "server_port": 8388,
+                    "method": "aes-256-gcm",
+                    "password": "secret",
+                }
+            ],
+        }
+    )
 
     @staticmethod
     def _base64(text: str) -> str:
@@ -1166,6 +1179,7 @@ class SubscriptionClassificationTests(unittest.TestCase):
             ("singbox", self.SINGBOX_JSON, SubscriptionFormat.SINGBOX_JSON),
             ("xray_root", self.XRAY_ROOT_JSON, SubscriptionFormat.XRAY_JSON),
             ("xray_outbounds", self.XRAY_OUTBOUNDS_JSON, SubscriptionFormat.XRAY_JSON),
+            ("sip008", self.SIP008_JSON, SubscriptionFormat.SIP008_JSON),
         )
         for label, payload, expected_format in cases:
             with self.subTest(format=label):
@@ -1191,6 +1205,12 @@ class SubscriptionClassificationTests(unittest.TestCase):
             )
             uri_extractor = stack.enter_context(
                 patch("parsers.subscription.parse_uri", return_value="uri-profile")
+            )
+            sip008_extractor = stack.enter_context(
+                patch(
+                    "parsers.subscription.parse_sip008_json_detailed",
+                    return_value=(["sip008-profile"], 0),
+                )
             )
 
             self.assertEqual(
@@ -1218,6 +1238,11 @@ class SubscriptionClassificationTests(unittest.TestCase):
                 "vless://uuid@base64.example.com:443"
             )
 
+            profiles, rejected = _parse_profiles_detailed(self.SIP008_JSON)
+            self.assertEqual((profiles, rejected), (["sip008-profile"], 0))
+            sip008_extractor.assert_called_once_with(self.SIP008_JSON)
+            self.assertEqual(json_extractor.call_count, 2)
+
     def test_classification_does_not_extract_or_build_profiles(self) -> None:
         with ExitStack() as stack:
             uri_extractor = stack.enter_context(
@@ -1229,11 +1254,15 @@ class SubscriptionClassificationTests(unittest.TestCase):
             json_extractor = stack.enter_context(
                 patch("parsers.subscription.parse_singbox_json_detailed")
             )
+            sip008_extractor = stack.enter_context(
+                patch("parsers.subscription.parse_sip008_json_detailed")
+            )
             payloads = (
                 self._base64("vless://uuid@base64.example.com:443"),
                 self.CLASH_YAML,
                 self.SINGBOX_JSON,
                 self.XRAY_ROOT_JSON,
+                self.SIP008_JSON,
             )
             for payload in payloads:
                 result = classify_subscription_text(payload)
@@ -1241,6 +1270,7 @@ class SubscriptionClassificationTests(unittest.TestCase):
         uri_extractor.assert_not_called()
         clash_extractor.assert_not_called()
         json_extractor.assert_not_called()
+        sip008_extractor.assert_not_called()
 
     def test_multiple_positive_signatures_are_explicit_ambiguity(self) -> None:
         ambiguous_payload = json.dumps(
@@ -1523,35 +1553,6 @@ class SubscriptionClassificationTests(unittest.TestCase):
                 profiles, rejected = _parse_profiles_detailed(payload)
                 self.assertEqual(len(profiles), expected_profiles)
                 self.assertEqual(rejected, expected_rejected)
-
-    def test_future_format_signatures_are_not_accepted(self) -> None:
-        # sing-box ``endpoints`` and root-level Xray arrays became supported in
-        # Task 23.7.6.3; Shadowsocks SIP008 stays unsupported until Task 23.7.6.4.
-        cases = (
-            (
-                "sip008",
-                json.dumps(
-                    {
-                        "version": 1,
-                        "servers": [
-                            {
-                                "server": "ss.example.com",
-                                "server_port": 8388,
-                                "password": "secret",
-                                "method": "aes-256-gcm",
-                            }
-                        ],
-                    }
-                ),
-            ),
-        )
-        for label, payload in cases:
-            with self.subTest(format=label):
-                self.assertIsInstance(
-                    classify_subscription_text(payload), UnrecognizedFormat
-                )
-                with self.assertRaises(ParseError):
-                    _parse_profiles_detailed(payload)
 
 
 class SingboxEndpointsAndXrayArrayTests(unittest.TestCase):
@@ -2012,8 +2013,8 @@ class SingboxEndpointsAndXrayArrayTests(unittest.TestCase):
         with self.assertRaisesRegex(ParseError, "Xray JSON array contains no supported"):
             _parse_profiles_detailed(text)
 
-    # 11 -- SIP008 stays unsupported and is not claimed by the new signatures.
-    def test_sip008_stays_unsupported_and_is_not_claimed_by_new_signatures(self) -> None:
+    # SIP008 is classified only as SIP008 and never parsed as another format.
+    def test_sip008_is_not_claimed_as_singbox_xray_or_uri(self) -> None:
         sip008 = json.dumps(
             {
                 "version": 1,
@@ -2029,16 +2030,17 @@ class SingboxEndpointsAndXrayArrayTests(unittest.TestCase):
         )
         wrapped = json.dumps([json.loads(sip008)])
 
-        self.assertIsInstance(classify_subscription_text(sip008), UnrecognizedFormat)
+        result = classify_subscription_text(sip008)
+        self.assertIsInstance(result, IdentifiedFormat)
+        self.assertIs(result.match.format, SubscriptionFormat.SIP008_JSON)
         with self.assertRaises(ParseError):
-            _parse_profiles_detailed(sip008)
-        # Inside a root array the element is an Xray-array element with no
-        # importable shape: controlled failure, never a Shadowsocks import.
+            parse_singbox_json(sip008)
+        with self.assertRaises(ParseError):
+            parse_uri(sip008)
+        # Inside a root array the element has no Xray shape: controlled failure,
+        # never an accidental SIP008 import through the Xray array path.
         with self.assertRaisesRegex(ParseError, "Xray JSON array contains no supported"):
             _parse_profiles_detailed(wrapped)
-        self.assertFalse(
-            any("sip008" in member.value.lower() for member in SubscriptionFormat)
-        )
 
     # Negotiation: an array body is accepted end-to-end and redaction stays.
     @patch("parsers.subscription._fetch")
@@ -2071,6 +2073,356 @@ class SingboxEndpointsAndXrayArrayTests(unittest.TestCase):
         self.assertIn("subscription negotiation failed", str(captured.exception))
         self.assertIn("Xray JSON array contains no supported profiles", str(captured.exception))
         self.assertNotIn("secret-token", str(captured.exception))
+
+
+class Sip008ParserTests(unittest.TestCase):
+    """Task 23.7.6.4: Shadowsocks SIP008 classification, extraction and plugins."""
+
+    @staticmethod
+    def _server(**overrides):
+        server = {
+            "server": "ss.example.com",
+            "server_port": 8388,
+            "method": "aes-256-gcm",
+            "password": "secret",
+        }
+        server.update(overrides)
+        return server
+
+    @staticmethod
+    def _payload(servers, *, version=1):
+        return json.dumps({"version": version, "servers": servers})
+
+    @staticmethod
+    def _base64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    def test_sip008_v1_servers_classify_and_extract_in_order(self) -> None:
+        payload = self._payload(
+            [
+                self._server(
+                    id="srv-1",
+                    remarks="First Node",
+                    server="first.example.com",
+                    server_port=8388,
+                    method="aes-256-gcm",
+                    password="pw-1",
+                ),
+                self._server(
+                    id="srv-2",
+                    remarks="Second Node",
+                    server="second.example.com",
+                    server_port=8389,
+                    method="chacha20-ietf-poly1305",
+                    password="pw-2",
+                ),
+            ]
+        )
+
+        classification = classify_subscription_text(payload)
+        self.assertIsInstance(classification, IdentifiedFormat)
+        self.assertIs(classification.match.format, SubscriptionFormat.SIP008_JSON)
+        self.assertEqual(classification.match.evidence["version"], 1)
+        self.assertEqual(classification.match.evidence["servers"], 2)
+
+        profiles, rejected = _parse_profiles_detailed(payload)
+        self.assertEqual(rejected, 0)
+        self.assertEqual(
+            [profile.protocol for profile in profiles],
+            [ProtocolType.SHADOWSOCKS, ProtocolType.SHADOWSOCKS],
+        )
+        self.assertEqual([profile.name for profile in profiles], ["First Node", "Second Node"])
+        self.assertEqual([profile.id for profile in profiles], ["First Node", "Second Node"])
+        self.assertEqual(
+            [profile.config["host"] for profile in profiles],
+            ["first.example.com", "second.example.com"],
+        )
+        self.assertEqual([profile.config["port"] for profile in profiles], [8388, 8389])
+        self.assertEqual(
+            [profile.config["method"] for profile in profiles],
+            ["aes-256-gcm", "chacha20-ietf-poly1305"],
+        )
+        self.assertEqual([profile.config["password"] for profile in profiles], ["pw-1", "pw-2"])
+
+        from parsers import parse_sip008_json
+
+        direct = parse_sip008_json(payload)
+        self.assertEqual([profile.name for profile in direct], ["First Node", "Second Node"])
+
+    def test_sip008_name_prefers_remarks_then_stable_id_then_host(self) -> None:
+        payload = self._payload(
+            [
+                self._server(remarks="Remark Name", id="stable-id"),
+                self._server(id="stable-second"),
+                self._server(server="host-only.example.com"),
+            ]
+        )
+
+        profiles, rejected = _parse_profiles_detailed(payload)
+
+        self.assertEqual(rejected, 0)
+        self.assertEqual(
+            [profile.name for profile in profiles],
+            ["Remark Name", "stable-second", "host-only.example.com"],
+        )
+
+    def test_sip008_version_2_is_identified_but_rejected_without_partial_profiles(self) -> None:
+        payload = self._payload(
+            [self._server(remarks="one"), self._server(remarks="two", server="two.example.com")],
+            version=2,
+        )
+
+        classification = classify_subscription_text(payload)
+
+        self.assertIsInstance(classification, IdentifiedFormat)
+        self.assertIs(classification.match.format, SubscriptionFormat.SIP008_JSON)
+        with self.assertRaisesRegex(ParseError, "unsupported SIP008 version: 2"):
+            _parse_profiles_detailed(payload)
+
+    def test_sip008_signature_requires_integer_version_and_servers_array(self) -> None:
+        invalid_documents = (
+            json.dumps({"servers": [self._server()]}),
+            json.dumps({"version": "1", "servers": [self._server()]}),
+            json.dumps({"version": 1.0, "servers": [self._server()]}),
+            json.dumps({"version": True, "servers": [self._server()]}),
+            json.dumps({"version": 1}),
+            json.dumps({"version": 1, "servers": {"0": self._server()}}),
+            json.dumps({"version": 1, "servers": "nope"}),
+        )
+        for payload in invalid_documents:
+            with self.subTest(payload=payload):
+                result = classify_subscription_text(payload)
+                self.assertIsInstance(result, UnrecognizedFormat)
+                checks = {check.format: check.reason for check in result.checked}
+                self.assertIn(SubscriptionFormat.SIP008_JSON, checks)
+                self.assertTrue(checks[SubscriptionFormat.SIP008_JSON].strip())
+                with self.assertRaises(ParseError):
+                    _parse_profiles_detailed(payload)
+
+    def test_sip008_invalid_entries_fail_the_whole_document(self) -> None:
+        valid = self._server(
+            remarks="valid", server="valid.example.com", password="valid-secret"
+        )
+        cases = (
+            ("loopback ipv4", self._server(server="127.0.0.1", password="top-secret")),
+            ("localhost", self._server(server="localhost", password="top-secret")),
+            ("port zero", self._server(server_port=0)),
+            ("port above range", self._server(server_port=65536)),
+            ("port not numeric", self._server(server_port="not-a-port")),
+            ("empty method", self._server(method="")),
+            ("empty password", self._server(password="")),
+            ("non-object entry", "not-a-server"),
+        )
+        for label, bad in cases:
+            payload = self._payload([valid, bad])
+            with self.subTest(case=label):
+                self.assertIsInstance(
+                    classify_subscription_text(payload), IdentifiedFormat
+                )
+                with self.assertRaises(ParseError) as captured:
+                    _parse_profiles_detailed(payload)
+                message = str(captured.exception)
+                self.assertIn("SIP008 server entry 2", message)
+                self.assertNotIn("top-secret", message)
+                self.assertNotIn("valid-secret", message)
+
+    def test_sip008_document_with_no_importable_profiles_fails_controlled(self) -> None:
+        payload = self._payload([])
+
+        classification = classify_subscription_text(payload)
+
+        self.assertIsInstance(classification, IdentifiedFormat)
+        self.assertIs(classification.match.format, SubscriptionFormat.SIP008_JSON)
+        with self.assertRaisesRegex(ParseError, "SIP008 JSON contains no supported profiles"):
+            _parse_profiles_detailed(payload)
+
+    def test_sip008_valid_plugin_fields_are_preserved_exactly(self) -> None:
+        obfs_opts = "obfs=http;obfs-host=cdn.example.com"
+        v2ray_opts = "mode=websocket;tls;host=cdn.example.com;path=/ws"
+        payload = self._payload(
+            [
+                self._server(remarks="obfs", plugin="obfs-local", plugin_opts=obfs_opts),
+                self._server(
+                    remarks="v2ray", plugin="v2ray-plugin", plugin_opts=v2ray_opts
+                ),
+            ]
+        )
+
+        profiles, rejected = _parse_profiles_detailed(payload)
+
+        self.assertEqual(rejected, 0)
+        self.assertEqual(profiles[0].config["plugin"], "obfs-local")
+        self.assertEqual(profiles[0].config["plugin_opts"], obfs_opts)
+        self.assertEqual(profiles[1].config["plugin"], "v2ray-plugin")
+        self.assertEqual(profiles[1].config["plugin_opts"], v2ray_opts)
+
+    def test_sip008_invalid_plugins_fail_without_partial_profiles(self) -> None:
+        valid = self._server(remarks="valid")
+        cases = (
+            (
+                "unsupported plugin",
+                self._server(plugin="simple-obfs", plugin_opts="obfs=http"),
+            ),
+            ("plugin not string", self._server(plugin=1, plugin_opts="obfs=http")),
+            (
+                "plugin_opts not string",
+                self._server(plugin="obfs-local", plugin_opts=None),
+            ),
+            (
+                "plugin_opts list",
+                self._server(plugin="v2ray-plugin", plugin_opts=["mode=websocket"]),
+            ),
+            ("missing plugin_opts", self._server(plugin="obfs-local")),
+            ("missing plugin", self._server(plugin_opts="obfs=http")),
+            (
+                "blank plugin_opts",
+                self._server(plugin="obfs-local", plugin_opts="   "),
+            ),
+        )
+        for label, bad in cases:
+            payload = self._payload([valid, bad])
+            with self.subTest(case=label):
+                with self.assertRaises(ParseError) as captured:
+                    _parse_profiles_detailed(payload)
+                message = str(captured.exception)
+                self.assertIn("SIP008 server entry 2", message)
+                self.assertNotIn("simple-obfs", message)
+                self.assertNotIn("mode=websocket", message)
+                self.assertNotIn("secret", message)
+
+    def test_sip008_negative_and_existing_formats_do_not_regress(self) -> None:
+        cases = (
+            (
+                "plaintext",
+                "vless://uuid@plain.example.com:443?encryption=none",
+                SubscriptionFormat.PLAINTEXT_LINK_LIST,
+            ),
+            (
+                "base64",
+                self._base64("vless://uuid@base64.example.com:443?encryption=none"),
+                SubscriptionFormat.BASE64_LINK_LIST,
+            ),
+            (
+                "clash",
+                "proxies:\n  - name: clash1\n    type: trojan\n    server: clash.example.com\n    port: 443\n    password: secret\n",
+                SubscriptionFormat.CLASH_YAML,
+            ),
+            (
+                "singbox",
+                json.dumps(
+                    {
+                        "outbounds": [
+                            {
+                                "type": "vless",
+                                "tag": "sb1",
+                                "server": "sb.example.com",
+                                "server_port": 443,
+                                "uuid": "uuid-1",
+                            }
+                        ]
+                    }
+                ),
+                SubscriptionFormat.SINGBOX_JSON,
+            ),
+            (
+                "xray_root_array",
+                json.dumps(
+                    [
+                        {
+                            "protocol": "vmess",
+                            "tag": "xr1",
+                            "settings": {
+                                "vnext": [
+                                    {
+                                        "address": "xr.example.com",
+                                        "port": 443,
+                                        "users": [{"id": "uuid-2"}],
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                ),
+                SubscriptionFormat.XRAY_JSON,
+            ),
+        )
+        for label, payload, expected_format in cases:
+            with self.subTest(format=label):
+                classification = classify_subscription_text(payload)
+                self.assertIsInstance(classification, IdentifiedFormat)
+                self.assertIs(classification.match.format, expected_format)
+                profiles, rejected = _parse_profiles_detailed(payload)
+                self.assertGreaterEqual(len(profiles), 1)
+                self.assertEqual(rejected, 0)
+        for negative in (
+            json.dumps({"servers": []}),
+            json.dumps({"version": "1", "servers": []}),
+            json.dumps({"version": True, "servers": []}),
+        ):
+            with self.subTest(negative=negative):
+                self.assertIsInstance(
+                    classify_subscription_text(negative), UnrecognizedFormat
+                )
+                with self.assertRaises(ParseError):
+                    _parse_profiles_detailed(negative)
+
+    @patch("parsers.subscription._fetch")
+    def test_fetch_subscription_selects_valid_sip008_candidate(self, fetch_mock) -> None:
+        valid = self._payload(
+            [self._server(remarks="valid-node", server="valid.example.com")]
+        )
+        invalid = self._payload(
+            [
+                self._server(remarks="valid-node", server="valid.example.com"),
+                self._server(
+                    remarks="bad-plugin",
+                    server="bad.example.com",
+                    plugin="simple-obfs",
+                    plugin_opts="obfs=http",
+                ),
+            ]
+        )
+
+        def fetch_response(_url: str, *, user_agent: str):
+            if user_agent == DEFAULT_SUBSCRIPTION_USER_AGENT:
+                return invalid, {}
+            if user_agent == "Karing":
+                return valid, {}
+            raise ParseError("subscription fetch timed out")
+
+        fetch_mock.side_effect = fetch_response
+        with patch.dict("os.environ", {}, clear=True):
+            result = fetch_subscription("https://example.com/sub")
+
+        self.assertEqual([profile.name for profile in result.profiles], ["valid-node"])
+        self.assertEqual(result.rejected_profiles, 0)
+        self.assertEqual(result.user_agent, "Karing")
+
+    @patch("parsers.subscription._fetch")
+    def test_fetch_subscription_redacts_invalid_sip008_failure(self, fetch_mock) -> None:
+        invalid = self._payload(
+            [
+                self._server(
+                    remarks="bad-plugin",
+                    password="pw-secret",
+                    plugin="simple-obfs",
+                    plugin_opts="host=secret.example.com",
+                )
+            ]
+        )
+        fetch_mock.return_value = (invalid, {})
+
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(ParseError) as captured:
+                fetch_subscription("https://example.com/sub/private-token")
+
+        message = str(captured.exception)
+        self.assertIn("subscription negotiation failed", message)
+        self.assertIn("SIP008", message)
+        self.assertNotIn("private-token", message)
+        self.assertNotIn("https://example.com", message)
+        self.assertNotIn("pw-secret", message)
+        self.assertNotIn("secret.example.com", message)
 
 
 class SubscriptionUserinfoTests(unittest.TestCase):

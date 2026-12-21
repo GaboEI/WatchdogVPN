@@ -74,6 +74,7 @@ SING_BOX_LOG_LEVELS = {
 RESOLVED_FLUSH_TIMEOUT_SECONDS = 5
 RESOLVED_FLUSH_ATTEMPTS = 3
 RESOLVED_FLUSH_RETRY_DELAY_SECONDS = 1.0
+SHADOWSOCKS_SUPPORTED_PLUGINS = frozenset({"obfs-local", "v2ray-plugin"})
 
 
 def _resolved_flush_stderr_is_transient(stderr: str) -> bool:
@@ -731,6 +732,25 @@ class SingBoxDriver(BaseDriver, ReentrantConnectGuard):
         config.setdefault("outbounds", []).append(outbound)
         return outbound
 
+    def _shadowsocks_plugin_fields(
+        self, cfg: dict[str, Any]
+    ) -> tuple[str | None, str | None]:
+        has_plugin = "plugin" in cfg
+        has_plugin_opts = "plugin_opts" in cfg
+        if not has_plugin and not has_plugin_opts:
+            return None, None
+        if not has_plugin or not has_plugin_opts:
+            raise ValueError("Shadowsocks plugin configuration is incomplete")
+        plugin = cfg["plugin"]
+        plugin_opts = cfg["plugin_opts"]
+        if not isinstance(plugin, str) or not isinstance(plugin_opts, str):
+            raise ValueError("Shadowsocks plugin fields must be strings")
+        if plugin not in SHADOWSOCKS_SUPPORTED_PLUGINS:
+            raise ValueError("Shadowsocks plugin is not supported by sing-box")
+        if not plugin_opts.strip():
+            raise ValueError("Shadowsocks plugin_opts is empty")
+        return plugin, plugin_opts
+
     def _protocol_to_outbound(self, profile: Profile) -> dict[str, Any]:
         cfg = profile.config
         if profile.protocol is ProtocolType.VLESS:
@@ -836,7 +856,7 @@ class SingBoxDriver(BaseDriver, ReentrantConnectGuard):
                 outbound["udp_relay_mode"] = udp_relay_mode
             return outbound
         if profile.protocol is ProtocolType.SHADOWSOCKS:
-            return {
+            outbound = {
                 "type": "shadowsocks",
                 "tag": profile.name,
                 "server": cfg.get("host") or cfg.get("server"),
@@ -844,6 +864,11 @@ class SingBoxDriver(BaseDriver, ReentrantConnectGuard):
                 "method": cfg.get("method"),
                 "password": cfg.get("password"),
             }
+            plugin, plugin_opts = self._shadowsocks_plugin_fields(cfg)
+            if plugin is not None:
+                outbound["plugin"] = plugin
+                outbound["plugin_opts"] = plugin_opts
+            return outbound
         if profile.protocol is ProtocolType.SOCKS:
             outbound = {
                 "type": "socks",

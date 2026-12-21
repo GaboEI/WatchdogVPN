@@ -132,6 +132,157 @@ class SubscriptionProviderTests(unittest.TestCase):
             self.assertEqual(ProviderStore(Path(tmp) / "providers.json").list(), [])
             self.assertEqual(ProfileStore(Path(tmp) / "profiles.json").list(), [])
 
+    def test_add_sip008_provider_persists_servers_with_plugins(self) -> None:
+        body = json.dumps(
+            {
+                "version": 1,
+                "servers": [
+                    {
+                        "remarks": "SIP008 Plain",
+                        "server": "one.example.com",
+                        "server_port": 8388,
+                        "method": "aes-256-gcm",
+                        "password": "pw-1",
+                    },
+                    {
+                        "remarks": "SIP008 Plugin",
+                        "server": "two.example.com",
+                        "server_port": 8389,
+                        "method": "chacha20-ietf-poly1305",
+                        "password": "pw-2",
+                        "plugin": "v2ray-plugin",
+                        "plugin_opts": "mode=websocket;tls;host=cdn.example.com;path=/ws",
+                    },
+                ],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = SubscriptionProvider(
+                provider_store=ProviderStore(Path(tmp) / "providers.json"),
+                profile_store=ProfileStore(Path(tmp) / "profiles.json"),
+            )
+            with patch("parsers.subscription._fetch", return_value=(body, {})):
+                stored = provider.add("https://provider.example/sub", "SIP008 Provider")
+
+            profiles = ProfileStore(Path(tmp) / "profiles.json").list()
+            self.assertEqual(stored.profiles, [profile.id for profile in profiles])
+            self.assertEqual(
+                [profile.name for profile in profiles], ["SIP008 Plain", "SIP008 Plugin"]
+            )
+            self.assertEqual(
+                [profile.source for profile in profiles],
+                [ProfileSource.SUBSCRIPTION, ProfileSource.SUBSCRIPTION],
+            )
+            self.assertNotIn("plugin", profiles[0].config)
+            self.assertEqual(profiles[1].config["plugin"], "v2ray-plugin")
+            self.assertEqual(
+                profiles[1].config["plugin_opts"],
+                "mode=websocket;tls;host=cdn.example.com;path=/ws",
+            )
+
+    def test_add_invalid_sip008_plugin_mutates_neither_store(self) -> None:
+        body = json.dumps(
+            {
+                "version": 1,
+                "servers": [
+                    {
+                        "remarks": "SIP008 Plain",
+                        "server": "one.example.com",
+                        "server_port": 8388,
+                        "method": "aes-256-gcm",
+                        "password": "pw-1",
+                    },
+                    {
+                        "remarks": "SIP008 Bad Plugin",
+                        "server": "two.example.com",
+                        "server_port": 8389,
+                        "method": "aes-256-gcm",
+                        "password": "pw-secret",
+                        "plugin": "simple-obfs",
+                        "plugin_opts": "obfs=http;obfs-host=secret.example.com",
+                    },
+                ],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = SubscriptionProvider(
+                provider_store=ProviderStore(Path(tmp) / "providers.json"),
+                profile_store=ProfileStore(Path(tmp) / "profiles.json"),
+            )
+            with patch("parsers.subscription._fetch", return_value=(body, {})):
+                with self.assertRaises(ParseError) as captured:
+                    provider.add("https://provider.example/private-token", "SIP008 Provider")
+
+            message = str(captured.exception)
+            self.assertIn("SIP008", message)
+            self.assertNotIn("private-token", message)
+            self.assertNotIn("pw-secret", message)
+            self.assertNotIn("secret.example.com", message)
+            self.assertEqual(ProviderStore(Path(tmp) / "providers.json").list(), [])
+            self.assertEqual(ProfileStore(Path(tmp) / "profiles.json").list(), [])
+
+    def test_invalid_sip008_update_preserves_stores_byte_exact(self) -> None:
+        valid = json.dumps(
+            {
+                "version": 1,
+                "servers": [
+                    {
+                        "remarks": "SIP008 One",
+                        "server": "one.example.com",
+                        "server_port": 8388,
+                        "method": "aes-256-gcm",
+                        "password": "pw-1",
+                    }
+                ],
+            }
+        )
+        invalid = json.dumps(
+            {
+                "version": 1,
+                "servers": [
+                    {
+                        "remarks": "SIP008 One",
+                        "server": "one.example.com",
+                        "server_port": 8388,
+                        "method": "aes-256-gcm",
+                        "password": "pw-1",
+                    },
+                    {
+                        "remarks": "SIP008 Incomplete Plugin",
+                        "server": "two.example.com",
+                        "server_port": 8389,
+                        "method": "aes-256-gcm",
+                        "password": "pw-secret",
+                        "plugin": "v2ray-plugin",
+                    },
+                ],
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = SubscriptionProvider(
+                provider_store=ProviderStore(Path(tmp) / "providers.json"),
+                profile_store=ProfileStore(Path(tmp) / "profiles.json"),
+            )
+            provider_path = Path(tmp) / "providers.json"
+            profile_path = Path(tmp) / "profiles.json"
+            with patch("parsers.subscription._fetch", return_value=(valid, {})):
+                stored = provider.add(
+                    "https://provider.example/private-token", "SIP008 Provider"
+                )
+            provider_before = provider_path.read_bytes()
+            profile_before = profile_path.read_bytes()
+
+            with patch("parsers.subscription._fetch", return_value=(invalid, {})):
+                with self.assertRaises(ParseError) as captured:
+                    provider.update(stored.id)
+
+            message = str(captured.exception)
+            self.assertIn("SIP008", message)
+            self.assertNotIn("private-token", message)
+            self.assertNotIn("pw-secret", message)
+            self.assertEqual(provider_path.read_bytes(), provider_before)
+            self.assertEqual(profile_path.read_bytes(), profile_before)
+
     def test_update_adds_removes_and_updates_profiles(self) -> None:
         calls = {"count": 0}
 
