@@ -888,5 +888,148 @@ class ManualProviderRootXrayArrayTests(unittest.TestCase):
                     self.assertEqual(provider.last_imported, [])
 
 
+class ManualProviderStructuredRejectionTests(unittest.TestCase):
+    """Task 23.7.6.5: invalid/unsupported structured input persists nothing."""
+
+    @staticmethod
+    def _provider(store_path: Path) -> ManualProvider:
+        return ManualProvider(ProfileStore(store_path), rotation_prompt=lambda _profile: False)
+
+    @staticmethod
+    def _singbox_node(tag: str, host: str, port: int = 443) -> dict:
+        return {
+            "type": "vless",
+            "tag": tag,
+            "server": host,
+            "server_port": port,
+            "uuid": f"uuid-{tag}",
+        }
+
+    @staticmethod
+    def _xray_outbound(tag: str, host: str, user_id: str | None = None) -> dict:
+        user = {} if user_id is None else {"id": user_id}
+        return {
+            "protocol": "vmess",
+            "tag": tag,
+            "settings": {
+                "vnext": [
+                    {"address": host, "port": 443, "users": [user]}
+                ]
+            },
+        }
+
+    def test_invalid_structured_documents_do_not_persist_partial_profiles(self) -> None:
+        good_singbox = self._singbox_node("good", "good.example.com")
+        good_xray = self._xray_outbound("xr-good", "xr-good.example.com", "uuid-good")
+        cases = (
+            (
+                "singbox outbounds with invalid port sibling",
+                {
+                    "outbounds": [
+                        good_singbox,
+                        self._singbox_node("bad-port", "bad.example.com", port=70000),
+                    ]
+                },
+            ),
+            (
+                "singbox endpoints with invalid sibling",
+                {
+                    "outbounds": [good_singbox],
+                    "endpoints": [
+                        {
+                            "type": "wireguard",
+                            "tag": "wg-missing-key",
+                            "server": "wg.example.com",
+                            "server_port": 51820,
+                            "public_key": "public",
+                        }
+                    ],
+                },
+            ),
+            (
+                "xray outbounds with missing uuid sibling",
+                {
+                    "outbounds": [
+                        good_xray,
+                        self._xray_outbound("xr-missing", "xr-missing.example.com", user_id=None),
+                    ]
+                },
+            ),
+            (
+                "xray root outbound with loopback endpoint",
+                self._xray_outbound("xr-loop", "127.0.0.1", "uuid-loop"),
+            ),
+        )
+        for label, payload in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    store_path = Path(tmp) / "profiles.json"
+                    provider = self._provider(store_path)
+
+                    with self.assertRaises(ParseError):
+                        provider.preview_file(
+                            self._write_payload(Path(tmp), payload)
+                        )
+                    with self.assertRaises(ParseError):
+                        provider.from_text(json.dumps(payload))
+
+                    self.assertFalse(store_path.exists())
+                    self.assertEqual(provider.last_imported, [])
+
+    def test_unsupported_structured_documents_publish_nothing(self) -> None:
+        cases = (
+            ("singbox unsupported type", {"outbounds": [{"type": "ssr", "tag": "legacy"}]}),
+            (
+                "singbox endpoints unsupported type",
+                {"endpoints": [{"type": "tailscale", "tag": "ts"}]},
+            ),
+            ("xray outbounds unsupported protocol", {"outbounds": [{"protocol": "ssr", "tag": "xr"}]}),
+            ("xray root unsupported protocol", {"protocol": "freedom", "tag": "direct"}),
+        )
+        for label, payload in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    store_path = Path(tmp) / "profiles.json"
+                    provider = self._provider(store_path)
+
+                    with self.assertRaises(ParseError):
+                        provider.from_text(json.dumps(payload))
+
+                    self.assertFalse(store_path.exists())
+                    self.assertEqual(provider.last_imported, [])
+
+    def test_failed_structured_import_preserves_existing_store_byte_exact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "profiles.json"
+            provider = self._provider(store_path)
+            provider.from_uri("vless://uuid-existing@existing.example.com:443?encryption=none")
+            before = store_path.read_bytes()
+            imported_before = [profile.id for profile in provider.last_imported]
+
+            invalid_singbox = json.dumps(
+                {
+                    "outbounds": [
+                        self._singbox_node("good", "good.example.com"),
+                        self._singbox_node("bad-port", "bad.example.com", port=70000),
+                    ]
+                }
+            )
+            with self.assertRaises(ParseError):
+                provider.from_text(invalid_singbox)
+
+            self.assertEqual(store_path.read_bytes(), before)
+            self.assertEqual([profile.id for profile in provider.last_imported], imported_before)
+            self.assertEqual(
+                [profile.id for profile in ProfileStore(store_path).list()],
+                ["existing.example.com"],
+            )
+
+    @staticmethod
+    def _write_payload(directory: Path, payload) -> str:
+        path = directory / "structured.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return str(path)
+
+
 if __name__ == "__main__":
     unittest.main()

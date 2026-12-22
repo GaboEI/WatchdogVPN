@@ -2425,6 +2425,446 @@ class Sip008ParserTests(unittest.TestCase):
         self.assertNotIn("secret.example.com", message)
 
 
+class UnifiedRejectedCountRegressionTests(unittest.TestCase):
+    """Task 23.7.6.5: unified rejected-count reporting across every format."""
+
+    @staticmethod
+    def _base64(text: str) -> str:
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+    @staticmethod
+    def _singbox_node(tag: str, host: str, kind: str = "vless") -> dict:
+        node = {"type": kind, "tag": tag, "server": host, "server_port": 443}
+        if kind == "vless":
+            node["uuid"] = f"uuid-{tag}"
+        elif kind == "trojan":
+            node["password"] = f"secret-{tag}"
+        return node
+
+    @staticmethod
+    def _wireguard_endpoint(tag: str, host: str) -> dict:
+        return {
+            "type": "wireguard",
+            "tag": tag,
+            "server": host,
+            "server_port": 51820,
+            "private_key": f"private-{tag}",
+            "public_key": f"public-{tag}",
+        }
+
+    @staticmethod
+    def _xray_outbound(tag: str, host: str, protocol: str = "vmess") -> dict:
+        if protocol in {"vmess", "vless"}:
+            return {
+                "protocol": protocol,
+                "tag": tag,
+                "settings": {
+                    "vnext": [
+                        {"address": host, "port": 443, "users": [{"id": f"uuid-{tag}"}]}
+                    ]
+                },
+            }
+        return {
+            "protocol": protocol,
+            "tag": tag,
+            "settings": {
+                "servers": [{"address": host, "port": 443, "password": f"secret-{tag}"}]
+            },
+        }
+
+    @staticmethod
+    def _sip008_server(remarks: str, host: str) -> dict:
+        return {
+            "remarks": remarks,
+            "server": host,
+            "server_port": 8388,
+            "method": "aes-256-gcm",
+            "password": f"secret-{remarks}",
+        }
+
+    def _assert_parsed(
+        self,
+        payload: str,
+        *,
+        expected_format: SubscriptionFormat,
+        expected_names: list[str],
+        expected_rejected: int,
+    ) -> None:
+        classification = classify_subscription_text(payload)
+        self.assertIsInstance(classification, IdentifiedFormat)
+        self.assertIs(classification.match.format, expected_format)
+        profiles, rejected = _parse_profiles_detailed(payload)
+        self.assertEqual([profile.name for profile in profiles], expected_names)
+        self.assertEqual(rejected, expected_rejected)
+
+    def test_plain_uri_list_reports_zero_and_bad_line_is_rejected_whole(self) -> None:
+        payload = "\n".join(
+            (
+                "vless://uuid@plain.example.com:443?encryption=none",
+                "trojan://secret@plain.example.com:443?security=tls",
+                "hy2://password@plain.example.com:443?sni=plain.example.com",
+            )
+        )
+        self._assert_parsed(
+            payload,
+            expected_format=SubscriptionFormat.PLAINTEXT_LINK_LIST,
+            expected_names=["plain.example.com", "plain.example.com", "plain.example.com"],
+            expected_rejected=0,
+        )
+
+        bad_payload = payload + "\nnot-a-supported-uri"
+        self.assertIsInstance(
+            classify_subscription_text(bad_payload), UnrecognizedFormat
+        )
+        with self.assertRaises(ParseError) as captured:
+            _parse_profiles_detailed(bad_payload)
+        self.assertIn("line 4", str(captured.exception))
+        self.assertNotIn("plain.example.com", str(captured.exception))
+
+    def test_base64_permissive_list_counts_each_invalid_line(self) -> None:
+        payload = self._base64(
+            "vless://uuid@b64.example.com:443?encryption=none\n"
+            "not-a-supported-uri\n"
+            "also-not-a-supported-uri"
+        )
+        self._assert_parsed(
+            payload,
+            expected_format=SubscriptionFormat.BASE64_LINK_LIST,
+            expected_names=["b64.example.com"],
+            expected_rejected=2,
+        )
+
+    def test_clash_yaml_counts_supported_and_unsupported_proxies(self) -> None:
+        clean = (
+            "proxies:\n"
+            "  - name: clash-1\n"
+            "    type: trojan\n"
+            "    server: clash.example.com\n"
+            "    port: 443\n"
+            "    password: secret\n"
+        )
+        mixed = clean + (
+            "  - name: clash-legacy\n"
+            "    type: ssr\n"
+            "    server: legacy.example.com\n"
+            "    port: 8388\n"
+        )
+        self._assert_parsed(
+            clean,
+            expected_format=SubscriptionFormat.CLASH_YAML,
+            expected_names=["clash-1"],
+            expected_rejected=0,
+        )
+        self._assert_parsed(
+            mixed,
+            expected_format=SubscriptionFormat.CLASH_YAML,
+            expected_names=["clash-1"],
+            expected_rejected=1,
+        )
+
+    def test_singbox_outbounds_counts_unsupported_types_and_excludes_control(self) -> None:
+        payload = json.dumps(
+            {
+                "outbounds": [
+                    self._singbox_node("sb-vless", "vless.example.com"),
+                    self._singbox_node("sb-trojan", "trojan.example.com", "trojan"),
+                    {"type": "ssr", "tag": "sb-legacy", "server": "legacy.example.com", "server_port": 443},
+                    {"type": "tor", "tag": "sb-tor"},
+                    {"type": "direct", "tag": "direct"},
+                    "malformed-node",
+                ]
+            }
+        )
+        self._assert_parsed(
+            payload,
+            expected_format=SubscriptionFormat.SINGBOX_JSON,
+            expected_names=["sb-vless", "sb-trojan"],
+            expected_rejected=3,
+        )
+
+    def test_singbox_endpoints_only_counts_unsupported_types(self) -> None:
+        payload = json.dumps(
+            {
+                "endpoints": [
+                    self._wireguard_endpoint("wg-1", "wg1.example.com"),
+                    {"type": "tailscale", "tag": "ts-1"},
+                    "malformed-endpoint",
+                    {"type": "direct", "tag": "direct"},
+                ]
+            }
+        )
+        self._assert_parsed(
+            payload,
+            expected_format=SubscriptionFormat.SINGBOX_JSON,
+            expected_names=["wg-1"],
+            expected_rejected=2,
+        )
+
+    def test_singbox_combined_arrays_keep_outbounds_first_and_count_both(self) -> None:
+        payload = json.dumps(
+            {
+                "endpoints": [
+                    self._wireguard_endpoint("wg-1", "wg1.example.com"),
+                    {"type": "tailscale", "tag": "ts-1"},
+                ],
+                "outbounds": [
+                    self._singbox_node("vl-1", "vl1.example.com"),
+                    {"type": "ssr", "tag": "legacy-1", "server": "legacy.example.com", "server_port": 443},
+                    {"type": "direct", "tag": "direct"},
+                    self._singbox_node("tr-1", "tr1.example.com", "trojan"),
+                ],
+            }
+        )
+        self._assert_parsed(
+            payload,
+            expected_format=SubscriptionFormat.SINGBOX_JSON,
+            expected_names=["vl-1", "tr-1", "wg-1"],
+            expected_rejected=2,
+        )
+
+    def test_xray_root_and_outbounds_objects_report_counts(self) -> None:
+        root_payload = json.dumps(self._xray_outbound("xr-root", "root.example.com"))
+        self._assert_parsed(
+            root_payload,
+            expected_format=SubscriptionFormat.XRAY_JSON,
+            expected_names=["xr-root"],
+            expected_rejected=0,
+        )
+
+        outbounds_payload = json.dumps(
+            {
+                "outbounds": [
+                    self._xray_outbound("xr-1", "xr1.example.com"),
+                    {"protocol": "ssr", "tag": "xr-legacy"},
+                    {"protocol": "freedom", "tag": "xr-direct"},
+                    "malformed-outbound",
+                ]
+            }
+        )
+        self._assert_parsed(
+            outbounds_payload,
+            expected_format=SubscriptionFormat.XRAY_JSON,
+            expected_names=["xr-1"],
+            expected_rejected=3,
+        )
+
+    def test_xray_root_array_mixed_shapes_counts_and_preserves_order(self) -> None:
+        payload = json.dumps(
+            [
+                {
+                    "outbounds": [
+                        self._xray_outbound("xr-1", "xr1.example.com"),
+                        {"protocol": "ssr", "tag": "xr-legacy"},
+                    ]
+                },
+                self._xray_outbound("xr-2", "xr2.example.com"),
+                {"unrelated": True},
+                "not-an-object",
+                {
+                    "outbounds": [
+                        self._xray_outbound("xr-3", "xr3.example.com"),
+                        "malformed-inner",
+                    ]
+                },
+                {"protocol": "freedom", "tag": "xr-direct"},
+            ]
+        )
+        self._assert_parsed(
+            payload,
+            expected_format=SubscriptionFormat.XRAY_JSON,
+            expected_names=["xr-1", "xr-2", "xr-3"],
+            expected_rejected=5,
+        )
+
+    def test_sip008_v1_reports_zero_rejected_for_strict_document(self) -> None:
+        payload = json.dumps(
+            {
+                "version": 1,
+                "servers": [
+                    self._sip008_server("first", "first.example.com"),
+                    self._sip008_server("second", "second.example.com"),
+                ],
+            }
+        )
+        self._assert_parsed(
+            payload,
+            expected_format=SubscriptionFormat.SIP008_JSON,
+            expected_names=["first", "second"],
+            expected_rejected=0,
+        )
+
+    def test_singbox_control_types_excluded_while_xray_protocols_are_counted(self) -> None:
+        singbox_payload = json.dumps(
+            {
+                "outbounds": [
+                    self._singbox_node("ok", "ok.example.com"),
+                    {"type": "direct", "tag": "direct"},
+                    {"type": "block", "tag": "block"},
+                    {"type": "dns", "tag": "dns"},
+                    {"type": "selector", "tag": "selector", "outbounds": ["ok"]},
+                    {"type": "urltest", "tag": "urltest", "outbounds": ["ok"]},
+                ]
+            }
+        )
+        self._assert_parsed(
+            singbox_payload,
+            expected_format=SubscriptionFormat.SINGBOX_JSON,
+            expected_names=["ok"],
+            expected_rejected=0,
+        )
+
+        xray_payload = json.dumps(
+            {
+                "outbounds": [
+                    self._xray_outbound("xr-ok", "xr.example.com"),
+                    {"protocol": "freedom", "tag": "direct"},
+                    {"protocol": "blackhole", "tag": "block"},
+                    {"protocol": "dns", "tag": "dns"},
+                ]
+            }
+        )
+        self._assert_parsed(
+            xray_payload,
+            expected_format=SubscriptionFormat.XRAY_JSON,
+            expected_names=["xr-ok"],
+            expected_rejected=3,
+        )
+
+    @patch("parsers.subscription._fetch")
+    def test_structured_rejected_count_breaks_tie_for_cleaner_candidate(self, fetch_mock) -> None:
+        dirty_xray_array = json.dumps(
+            [
+                self._xray_outbound("xr-1", "one.example.com"),
+                self._xray_outbound("xr-2", "two.example.com"),
+                {"protocol": "ssr", "tag": "legacy"},
+            ]
+        )
+        clean_singbox = json.dumps(
+            {
+                "outbounds": [
+                    self._singbox_node("sb-1", "one.example.com"),
+                    self._singbox_node("sb-2", "two.example.com"),
+                ]
+            }
+        )
+
+        def fetch_response(_url: str, *, user_agent: str):
+            if user_agent == DEFAULT_SUBSCRIPTION_USER_AGENT:
+                return dirty_xray_array, {}
+            if user_agent == "Karing":
+                return clean_singbox, {}
+            raise ParseError("subscription request rejected with HTTP status 403")
+
+        fetch_mock.side_effect = fetch_response
+
+        with patch.dict("os.environ", {}, clear=True):
+            result = fetch_subscription("https://example.com/sub")
+
+        self.assertEqual(result.user_agent, "Karing")
+        self.assertEqual([profile.name for profile in result.profiles], ["sb-1", "sb-2"])
+        self.assertEqual(result.rejected_profiles, 0)
+
+    @patch("parsers.subscription._fetch")
+    def test_structured_more_accepted_profiles_wins_over_clean_fewer(self, fetch_mock) -> None:
+        clean_single = json.dumps(
+            {"outbounds": [self._singbox_node("sb-only", "only.example.com")]}
+        )
+        dirty_larger = json.dumps(
+            {
+                "endpoints": [
+                    self._wireguard_endpoint("wg-1", "wg1.example.com"),
+                    {"type": "tailscale", "tag": "ts-1"},
+                ],
+                "outbounds": [
+                    self._singbox_node("sb-1", "sb1.example.com"),
+                    {"type": "ssr", "tag": "legacy"},
+                ],
+            }
+        )
+
+        def fetch_response(_url: str, *, user_agent: str):
+            if user_agent == DEFAULT_SUBSCRIPTION_USER_AGENT:
+                return clean_single, {}
+            if user_agent == "Karing":
+                return dirty_larger, {}
+            raise ParseError("subscription request rejected with HTTP status 403")
+
+        fetch_mock.side_effect = fetch_response
+
+        with patch.dict("os.environ", {}, clear=True):
+            result = fetch_subscription("https://example.com/sub")
+
+        self.assertEqual(result.user_agent, "Karing")
+        self.assertEqual(
+            [profile.name for profile in result.profiles], ["sb-1", "wg-1"]
+        )
+        self.assertEqual(result.rejected_profiles, 2)
+
+    @patch("parsers.subscription._fetch")
+    def test_structured_exact_tie_preserves_first_seen_candidate(self, fetch_mock) -> None:
+        first = json.dumps(
+            {
+                "outbounds": [
+                    self._singbox_node("first", "first.example.com"),
+                    {"type": "ssr", "tag": "legacy-first"},
+                ]
+            }
+        )
+        second = json.dumps(
+            [
+                self._xray_outbound("second", "second.example.com"),
+                {"protocol": "ssr", "tag": "legacy-second"},
+            ]
+        )
+
+        def fetch_response(_url: str, *, user_agent: str):
+            if user_agent == DEFAULT_SUBSCRIPTION_USER_AGENT:
+                return first, {}
+            if user_agent == "Karing":
+                return second, {}
+            raise ParseError("subscription request rejected with HTTP status 403")
+
+        fetch_mock.side_effect = fetch_response
+
+        with patch.dict("os.environ", {}, clear=True):
+            result = fetch_subscription("https://example.com/sub")
+
+        self.assertEqual(result.user_agent, DEFAULT_SUBSCRIPTION_USER_AGENT)
+        self.assertEqual([profile.name for profile in result.profiles], ["first"])
+        self.assertEqual(result.rejected_profiles, 1)
+
+    @patch("parsers.subscription._fetch")
+    def test_structured_selected_result_exposes_exact_rejected_count(self, fetch_mock) -> None:
+        payload = json.dumps(
+            {
+                "endpoints": [
+                    self._wireguard_endpoint("wg-1", "wg1.example.com"),
+                    {"type": "tailscale", "tag": "ts-1"},
+                ],
+                "outbounds": [
+                    self._singbox_node("sb-1", "sb1.example.com"),
+                    {"type": "ssr", "tag": "legacy"},
+                    {"type": "direct", "tag": "direct"},
+                ],
+            }
+        )
+
+        def fetch_response(_url: str, *, user_agent: str):
+            if user_agent == DEFAULT_SUBSCRIPTION_USER_AGENT:
+                return payload, {}
+            raise ParseError("subscription request rejected with HTTP status 403")
+
+        fetch_mock.side_effect = fetch_response
+
+        with patch.dict("os.environ", {}, clear=True):
+            result = fetch_subscription("https://example.com/sub")
+
+        self.assertEqual(
+            [profile.name for profile in result.profiles], ["sb-1", "wg-1"]
+        )
+        self.assertEqual(result.rejected_profiles, 2)
+
+
 class SubscriptionUserinfoTests(unittest.TestCase):
     def test_parse_subscription_userinfo_computes_used_and_limit(self) -> None:
         metadata = _parse_subscription_userinfo(

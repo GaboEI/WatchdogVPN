@@ -245,7 +245,13 @@ _SINGBOX_CONTROL_TYPES = frozenset({"direct", "block", "dns", "selector", "urlte
 
 
 def _is_control_outbound(outbound: dict[str, Any]) -> bool:
-    """True when an outbound is recognized as sing-box control flow."""
+    """True when an outbound is recognized as sing-box control flow.
+
+    The exclusion convention reads the sing-box ``type`` key only. An Xray
+    outbound declaring ``protocol: freedom`` (or another control protocol) has
+    no ``type`` key, so it is counted as an unsupported protocol entry rather
+    than excluded from incompleteness.
+    """
     outbound_type = str(outbound.get("type", "")).lower()
     return outbound_type in _SINGBOX_CONTROL_TYPES
 
@@ -271,9 +277,11 @@ def parse_singbox_json_detailed(
     """Parse sing-box or Xray JSON and report nodes that could not be imported.
 
     A recognized sing-box control-flow outbound is not a remote node and is
-    excluded from incompleteness. Every other outbound object that does not
-    yield an importable profile is counted so a structured candidate is never
-    treated as a complete, clean response while entries were silently skipped.
+    excluded from incompleteness through its sing-box ``type`` key. Every other
+    outbound object that does not yield an importable profile is counted,
+    including Xray protocol entries with an unrecognized or control protocol
+    such as ``freedom``, so a structured candidate is never treated as a
+    complete, clean response while entries were silently skipped.
     Malformed (non-object) ``outbounds`` and ``endpoints`` entries are counted
     too. A sing-box object may carry both arrays; ``endpoints`` entries go
     through exactly the same conversion and validation as ``outbounds`` entries.

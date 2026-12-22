@@ -692,6 +692,138 @@ class SubscriptionProviderTests(unittest.TestCase):
                 {"one.example.com", "four.example.com"},
             )
 
+    def test_update_incomplete_xray_root_array_preserves_state_byte_exact(self) -> None:
+        # Task 23.7.6.5: an unrecognized Xray protocol inside a mixed root array
+        # must surface a rejected count that blocks the partial replacement.
+        last_known_good = SubscriptionFetchResult(
+            profiles=[
+                _profile("one", "One", "one.example.com"),
+                _profile("two", "Two", "two.example.com"),
+            ]
+        )
+        incomplete_root_array = json.dumps(
+            [
+                {
+                    "protocol": "vmess",
+                    "tag": "xr-1",
+                    "settings": {
+                        "vnext": [
+                            {
+                                "address": "one.example.com",
+                                "port": 443,
+                                "users": [{"id": "u1"}],
+                            }
+                        ]
+                    },
+                },
+                {
+                    "protocol": "vmess",
+                    "tag": "xr-2",
+                    "settings": {
+                        "vnext": [
+                            {
+                                "address": "two.example.com",
+                                "port": 443,
+                                "users": [{"id": "u2"}],
+                            }
+                        ]
+                    },
+                },
+                {"protocol": "ssr", "tag": "legacy"},
+            ]
+        )
+
+        def fetch_response(_url: str, *, user_agent: str):
+            if user_agent == DEFAULT_SUBSCRIPTION_USER_AGENT:
+                return incomplete_root_array, {}
+            raise ParseError("subscription request rejected with HTTP status 403")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = SubscriptionProvider(
+                provider_store=ProviderStore(Path(tmp) / "providers.json"),
+                profile_store=ProfileStore(Path(tmp) / "profiles.json"),
+            )
+            provider_path = Path(tmp) / "providers.json"
+            profile_path = Path(tmp) / "profiles.json"
+            with patch(
+                "providers.subscription_provider.fetch_subscription",
+                side_effect=[last_known_good],
+            ):
+                stored = provider.add("https://provider.example/sub", "Provider")
+            provider_before = provider_path.read_bytes()
+            profile_before = profile_path.read_bytes()
+
+            with patch("parsers.subscription._fetch", side_effect=fetch_response):
+                with self.assertRaisesRegex(
+                    ParseError, r"incomplete profile set \(1 profile\(s\) rejected\)"
+                ):
+                    provider.update(stored.id)
+
+            self.assertEqual(provider_path.read_bytes(), provider_before)
+            self.assertEqual(profile_path.read_bytes(), profile_before)
+            names = {profile.name for profile in ProfileStore(profile_path).list()}
+            self.assertEqual(names, {"One", "Two"})
+
+    def test_update_incomplete_singbox_endpoints_preserves_state_byte_exact(self) -> None:
+        # Task 23.7.6.5: an unsupported endpoint type must count as a rejected
+        # node and fail closed instead of replacing the last-known-good state.
+        last_known_good = SubscriptionFetchResult(
+            profiles=[
+                _profile("one", "One", "one.example.com"),
+                _profile("two", "Two", "two.example.com"),
+            ]
+        )
+        incomplete_endpoints = json.dumps(
+            {
+                "outbounds": [
+                    {"type": "vless", "tag": "a", "server": "one.example.com", "server_port": 443, "uuid": "u1"},
+                    {"type": "vmess", "tag": "b", "server": "two.example.com", "server_port": 443, "uuid": "u2"},
+                ],
+                "endpoints": [
+                    {
+                        "type": "wireguard",
+                        "tag": "wg-1",
+                        "server": "wg.example.com",
+                        "server_port": 51820,
+                        "private_key": "private",
+                        "public_key": "public",
+                    },
+                    {"type": "tailscale", "tag": "ts-1"},
+                ],
+            }
+        )
+
+        def fetch_response(_url: str, *, user_agent: str):
+            if user_agent == DEFAULT_SUBSCRIPTION_USER_AGENT:
+                return incomplete_endpoints, {}
+            raise ParseError("subscription request rejected with HTTP status 403")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = SubscriptionProvider(
+                provider_store=ProviderStore(Path(tmp) / "providers.json"),
+                profile_store=ProfileStore(Path(tmp) / "profiles.json"),
+            )
+            provider_path = Path(tmp) / "providers.json"
+            profile_path = Path(tmp) / "profiles.json"
+            with patch(
+                "providers.subscription_provider.fetch_subscription",
+                side_effect=[last_known_good],
+            ):
+                stored = provider.add("https://provider.example/sub", "Provider")
+            provider_before = provider_path.read_bytes()
+            profile_before = profile_path.read_bytes()
+
+            with patch("parsers.subscription._fetch", side_effect=fetch_response):
+                with self.assertRaisesRegex(
+                    ParseError, r"incomplete profile set \(1 profile\(s\) rejected\)"
+                ):
+                    provider.update(stored.id)
+
+            self.assertEqual(provider_path.read_bytes(), provider_before)
+            self.assertEqual(profile_path.read_bytes(), profile_before)
+            names = {profile.name for profile in ProfileStore(profile_path).list()}
+            self.assertEqual(names, {"One", "Two"})
+
     def test_update_partial_refresh_preserves_manual_and_other_provider_profiles(self) -> None:
         results = [
             SubscriptionFetchResult(
