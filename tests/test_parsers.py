@@ -33,9 +33,11 @@ from parsers.subscription import (
     IdentifiedFormat,
     SubscriptionFormat,
     UnrecognizedFormat,
+    _extract_plaintext_link_list,
     _parse_profiles_detailed,
     _parse_subscription_userinfo,
     classify_subscription_text,
+    validate_subscription_url,
 )
 from models.profile import Profile, ProfileSource, ProtocolType, profile_fingerprint
 
@@ -72,6 +74,24 @@ class UriParserTests(unittest.TestCase):
             parse_uri("vless://uuid@example.com:notaport?encryption=none")
         with self.assertRaisesRegex(ParseError, "invalid port"):
             parse_uri("vless://uuid@example.com:99999?encryption=none")
+
+    def test_malformed_ipv6_uri_raises_controlled_parse_error(self) -> None:
+        for uri in (
+            "vless://uuid@[broken:443",
+            "trojan://secret@[broken:443",
+            "wg://publickey@[broken:51820?private_key=secret",
+        ):
+            with self.subTest(uri=uri):
+                with self.assertRaises(ParseError) as captured:
+                    parse_uri(uri)
+                self.assertNotIn("Invalid IPv6 URL", str(captured.exception))
+        with self.assertRaises(ParseError):
+            detect_scheme("vless://uuid@[broken:443")
+
+    def test_uri_parse_does_not_swallow_unexpected_errors(self) -> None:
+        with patch("parsers.uri.urlparse", side_effect=RuntimeError("unexpected bug")):
+            with self.assertRaises(RuntimeError):
+                parse_uri("vless://uuid@example.com:443?encryption=none")
 
     def test_remote_uri_rejects_loopback_endpoint(self) -> None:
         with self.assertRaisesRegex(ParseError, "globally routable"):
@@ -469,6 +489,13 @@ class SubscriptionParserTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaisesRegex(ParseError, "https required"):
                 fetch_and_parse(url)
 
+    def test_malformed_subscription_url_raises_controlled_parse_error(self) -> None:
+        with self.assertRaisesRegex(ParseError, "invalid subscription URL scheme"):
+            validate_subscription_url("https://[broken")
+        with self.assertRaises(ParseError) as captured:
+            fetch_and_parse("https://[broken")
+        self.assertNotIn("Invalid IPv6 URL", str(captured.exception))
+
     @patch("parsers.subscription.urlopen")
     def test_fetch_uses_subscription_user_agent(self, urlopen_mock) -> None:
         _mock_subscription_response(
@@ -518,6 +545,48 @@ class SubscriptionParserTests(unittest.TestCase):
         self.assertEqual(fetch_mock.call_count, 5)
         self.assertEqual(fetch_mock.call_args_list[0].kwargs["user_agent"], DEFAULT_SUBSCRIPTION_USER_AGENT)
         self.assertEqual(fetch_mock.call_args_list[1].kwargs["user_agent"], "Karing")
+
+    @patch("parsers.subscription._fetch")
+    def test_fetch_keeps_valid_candidate_after_malformed_plaintext_and_base64_candidates(
+        self, fetch_mock
+    ) -> None:
+        malformed_uri = "vless://uuid@[broken:443"
+        malformed_plaintext = f"{malformed_uri}\n"
+        malformed_base64 = base64.b64encode(malformed_uri.encode("utf-8")).decode("ascii")
+        valid = base64.b64encode(
+            b"vless://uuid@node.example.com:443?encryption=none"
+        ).decode("ascii")
+
+        for label, invalid in (
+            ("malformed_plaintext", malformed_plaintext),
+            ("malformed_base64", malformed_base64),
+        ):
+            with self.subTest(case=label):
+
+                def fetch_response(_url: str, *, user_agent: str, invalid=invalid):
+                    if user_agent == DEFAULT_SUBSCRIPTION_USER_AGENT:
+                        return invalid, {}
+                    if user_agent == "Karing":
+                        return valid, {}
+                    raise ParseError("subscription request rejected with HTTP status 403")
+
+                fetch_mock.reset_mock(side_effect=True)
+                fetch_mock.side_effect = fetch_response
+
+                with patch.dict("os.environ", {}, clear=True):
+                    result = fetch_subscription("https://example.com/sub")
+
+                self.assertEqual(result.user_agent, "Karing")
+                self.assertEqual(len(result.profiles), 1)
+                self.assertEqual(result.profiles[0].config["host"], "node.example.com")
+
+    @patch("parsers.subscription._fetch")
+    def test_fetch_does_not_swallow_unexpected_exceptions(self, fetch_mock) -> None:
+        fetch_mock.side_effect = RuntimeError("unexpected bug")
+
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                fetch_subscription("https://example.com/sub")
 
     @patch("parsers.subscription._fetch")
     def test_fetch_keeps_valid_candidate_after_later_format_error(self, fetch_mock) -> None:
@@ -1436,6 +1505,36 @@ class SubscriptionClassificationTests(unittest.TestCase):
                 _parse_profiles_detailed(payload)
         self.assertEqual(uri_extractor.call_count, 2)
 
+    def test_malformed_uri_plain_text_fails_with_line_number_not_raw_value_error(self) -> None:
+        payload = f"{self.PLAINTEXT_LINKS[0]}\nvless://uuid@[broken:443\n"
+
+        result = classify_subscription_text(payload)
+        self.assertIsInstance(result, IdentifiedFormat)
+        self.assertIs(result.match.format, SubscriptionFormat.PLAINTEXT_LINK_LIST)
+
+        with self.assertRaises(ParseError) as captured:
+            _extract_plaintext_link_list(payload)
+        self.assertIn("line 2", str(captured.exception))
+        self.assertNotIn("Invalid IPv6 URL", str(captured.exception))
+        self.assertNotIn("plain.example.com", str(captured.exception))
+
+        with self.assertRaises(ParseError) as parsed:
+            _parse_profiles_detailed(payload)
+        self.assertIn("line 2", str(parsed.exception))
+
+    def test_malformed_uri_base64_payload_is_controlled_classification_rejection(self) -> None:
+        encoded = self._base64("vless://uuid@[broken:443")
+
+        result = classify_subscription_text(encoded)
+        self.assertIsInstance(result, UnrecognizedFormat)
+        with self.assertRaises(ParseError):
+            _parse_profiles_detailed(encoded)
+
+    def test_malformed_uri_wrapping_does_not_swallow_unexpected_errors(self) -> None:
+        with patch("parsers.subscription.parse_uri", side_effect=RuntimeError("unexpected bug")):
+            with self.assertRaises(RuntimeError):
+                _parse_profiles_detailed(self.PLAINTEXT_LINKS[0])
+
     def test_empty_or_whitespace_only_plain_text_is_not_accepted(self) -> None:
         cases = (("empty", ""), ("spaces", "   \n \t\n"))
         for label, payload in cases:
@@ -1752,6 +1851,7 @@ class SingboxEndpointsAndXrayArrayTests(unittest.TestCase):
                     extra_peer={
                         "allowed_ips": ["0.0.0.0/0", "::/0"],
                         "reserved": [1, 2, 3],
+                        "pre_shared_key": "peer-preshared",
                     },
                 )
             ]
@@ -1776,6 +1876,7 @@ class SingboxEndpointsAndXrayArrayTests(unittest.TestCase):
         self.assertEqual(profile.config["address"], ["10.0.0.2/32"])
         self.assertEqual(profile.config["allowed_ips"], ["0.0.0.0/0", "::/0"])
         self.assertEqual(profile.config["reserved"], [1, 2, 3])
+        self.assertEqual(profile.config["pre_shared_key"], "peer-preshared")
 
         direct_profiles, direct_rejected = parse_singbox_json_detailed(payload)
         self.assertEqual(direct_rejected, 0)
@@ -1822,6 +1923,14 @@ class SingboxEndpointsAndXrayArrayTests(unittest.TestCase):
                 {**base, "peers": [{**peer, "address": "127.0.0.1"}]},
             ),
             ("invalid peer port", {**base, "peers": [{**peer, "port": 70000}]}),
+            (
+                "empty peer pre_shared_key",
+                {**base, "peers": [{**peer, "pre_shared_key": ""}]},
+            ),
+            (
+                "non-string peer pre_shared_key",
+                {**base, "peers": [{**peer, "pre_shared_key": 123}]},
+            ),
         )
         for label, endpoint in cases:
             with self.subTest(case=label):

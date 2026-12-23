@@ -684,6 +684,9 @@ class SingBoxDriver(BaseDriver, ReentrantConnectGuard):
         reserved = self._normalize_list(cfg.get("reserved"))
         if reserved:
             peer["reserved"] = reserved
+        pre_shared_key = cfg.get("pre_shared_key")
+        if pre_shared_key:
+            peer["pre_shared_key"] = pre_shared_key
 
         local_addresses = self._normalize_list(cfg.get("local_address") or cfg.get("address"))
         endpoint: dict[str, Any] = {

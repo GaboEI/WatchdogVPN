@@ -157,6 +157,13 @@ def _normalize_native_wireguard_endpoint(
         config.setdefault("allowed_ips", peer["allowed_ips"])
     if "reserved" in peer:
         config.setdefault("reserved", peer["reserved"])
+    if "pre_shared_key" in peer:
+        pre_shared_key = peer.get("pre_shared_key")
+        if not isinstance(pre_shared_key, str) or not pre_shared_key.strip():
+            raise ParseError(
+                "sing-box WireGuard endpoint peer pre_shared_key must be a non-empty string"
+            )
+        config.setdefault("pre_shared_key", pre_shared_key)
 
 
 def _profile_name(outbound: dict[str, Any], protocol: ProtocolType) -> str:

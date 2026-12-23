@@ -217,7 +217,13 @@ def _url_error_is_timeout(exc: URLError) -> bool:
 
 def validate_subscription_url(url: str) -> str:
     normalized = str(url or "").strip()
-    if urlparse(normalized).scheme != "https":
+    try:
+        scheme = urlparse(normalized).scheme
+    except ValueError as exc:
+        raise ParseError(
+            f"invalid subscription URL scheme (https required): {normalized}"
+        ) from exc
+    if scheme != "https":
         raise ParseError(f"invalid subscription URL scheme (https required): {normalized}")
     return normalized
 
@@ -371,6 +377,13 @@ def _match_plaintext_link_list(text: str) -> FormatMatch | FormatCheck:
     )
 
 
+def _safe_uri_scheme(uri: str) -> str:
+    try:
+        return (urlparse(uri).scheme or "").lower()
+    except ValueError:
+        return ""
+
+
 def _match_base64_link_list(text: str) -> FormatMatch | FormatCheck:
     decoded = _decode_base64_text(text)
     if decoded is None:
@@ -385,7 +398,7 @@ def _match_base64_link_list(text: str) -> FormatMatch | FormatCheck:
             "decoded payload contains no supported profiles",
         )
     schemes = sorted(
-        {(urlparse(line).scheme or "").lower() for line in lines} & set(SUPPORTED_SCHEMES)
+        {_safe_uri_scheme(line) for line in lines} & set(SUPPORTED_SCHEMES)
     )
     if not schemes:
         return FormatCheck(
