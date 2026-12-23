@@ -87,6 +87,25 @@ PROFILE_FINGERPRINT_DISPLAY_KEYS = {
     "name",
     "tag",
 }
+SIP008_FINGERPRINT_DISPLAY_KEYS = {
+    "remarks",
+}
+
+
+def _fingerprint_display_keys(profile: "Profile") -> frozenset[str]:
+    """Return display-only config keys for this profile's identity model.
+
+    SIP008 remarks are user-facing labels; excluding them is scoped to
+    SIP008-parsed Shadowsocks profiles only, leaving unrelated profiles' fields
+    part of their identity fingerprint.
+    """
+    if (
+        profile.protocol is ProtocolType.SHADOWSOCKS
+        and type(profile.config.get("sip008_version")) is int
+        and profile.config.get("sip008_version") == 1
+    ):
+        return frozenset(PROFILE_FINGERPRINT_DISPLAY_KEYS | SIP008_FINGERPRINT_DISPLAY_KEYS)
+    return frozenset(PROFILE_FINGERPRINT_DISPLAY_KEYS)
 
 
 def profile_fingerprint(profile: "Profile") -> str:
@@ -98,14 +117,21 @@ def profile_fingerprint(profile: "Profile") -> str:
     """
     payload = {
         "protocol": profile.protocol.value,
-        "config": _fingerprint_value(profile.config),
+        "config": _fingerprint_value(
+            profile.config, display_keys=_fingerprint_display_keys(profile)
+        ),
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _fingerprint_value(value: Any, *, key: str | None = None) -> Any:
-    if key in PROFILE_FINGERPRINT_DISPLAY_KEYS:
+def _fingerprint_value(
+    value: Any,
+    *,
+    key: str | None = None,
+    display_keys: frozenset[str] = frozenset(PROFILE_FINGERPRINT_DISPLAY_KEYS),
+) -> Any:
+    if key in display_keys:
         return None
     if key in PROFILE_FINGERPRINT_SECRET_KEYS or key in PROFILE_FINGERPRINT_RAW_KEYS:
         return {"sha256": _secret_digest(value)}
@@ -113,16 +139,18 @@ def _fingerprint_value(value: Any, *, key: str | None = None) -> Any:
         result: dict[str, Any] = {}
         for item_key, item_value in value.items():
             normalized_key = str(item_key).strip().lower()
-            if normalized_key in PROFILE_FINGERPRINT_DISPLAY_KEYS:
+            if normalized_key in display_keys:
                 continue
-            normalized_value = _fingerprint_value(item_value, key=normalized_key)
+            normalized_value = _fingerprint_value(
+                item_value, key=normalized_key, display_keys=display_keys
+            )
             if normalized_value is not None:
                 result[normalized_key] = normalized_value
         return result
     if isinstance(value, list):
-        return [_fingerprint_value(item) for item in value]
+        return [_fingerprint_value(item, display_keys=display_keys) for item in value]
     if isinstance(value, tuple):
-        return [_fingerprint_value(item) for item in value]
+        return [_fingerprint_value(item, display_keys=display_keys) for item in value]
     if isinstance(value, str):
         return value.strip()
     return value

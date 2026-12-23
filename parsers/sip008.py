@@ -103,6 +103,7 @@ def parse_sip008_json_detailed(data: str | dict[str, Any]) -> tuple[list[Profile
         config = dict(entry)
         config["host"] = host
         config["port"] = entry.get("server_port")
+        config["sip008_version"] = version
         config.setdefault("raw", entry)
         profile = Profile(
             id=name,

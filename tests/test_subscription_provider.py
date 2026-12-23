@@ -283,6 +283,57 @@ class SubscriptionProviderTests(unittest.TestCase):
             self.assertEqual(provider_path.read_bytes(), provider_before)
             self.assertEqual(profile_path.read_bytes(), profile_before)
 
+    def test_update_preserves_sip008_node_id_and_state_when_remarks_change(self) -> None:
+        def sip008(remarks: str) -> str:
+            return json.dumps(
+                {
+                    "version": 1,
+                    "servers": [
+                        {
+                            "id": "stable-node",
+                            "remarks": remarks,
+                            "server": "ss.example.com",
+                            "server_port": 8388,
+                            "method": "aes-256-gcm",
+                            "password": "pw-1",
+                        }
+                    ],
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = SubscriptionProvider(
+                provider_store=ProviderStore(Path(tmp) / "providers.json"),
+                profile_store=ProfileStore(Path(tmp) / "profiles.json"),
+            )
+            profile_store = ProfileStore(Path(tmp) / "profiles.json")
+            with patch("parsers.subscription._fetch", return_value=(sip008("Before"), {})):
+                stored = provider.add("https://provider.example/sub", "SIP008 Provider")
+
+            self.assertEqual(len(stored.profiles), 1)
+            old_id = stored.profiles[0]
+            existing = profile_store.get(old_id)
+            self.assertIsNotNone(existing)
+            assert existing is not None
+            existing.enabled = False
+            existing.in_rotation_pool = False
+            profile_store.update(existing)
+
+            with patch("parsers.subscription._fetch", return_value=(sip008("After"), {})):
+                changes = provider.update(stored.id)
+
+            profiles = profile_store.list()
+            self.assertEqual(changes, 1)
+            self.assertEqual([profile.id for profile in profiles], [old_id])
+            self.assertEqual(profiles[0].name, "After")
+            self.assertEqual(profiles[0].config["remarks"], "After")
+            self.assertEqual(profiles[0].config["raw"]["remarks"], "After")
+            self.assertFalse(profiles[0].enabled)
+            self.assertFalse(profiles[0].in_rotation_pool)
+            updated_provider = ProviderStore(Path(tmp) / "providers.json").get(stored.id)
+            assert updated_provider is not None
+            self.assertEqual(updated_provider.profiles, [old_id])
+
     def test_update_adds_removes_and_updates_profiles(self) -> None:
         calls = {"count": 0}
 

@@ -37,7 +37,7 @@ from parsers.subscription import (
     _parse_subscription_userinfo,
     classify_subscription_text,
 )
-from models.profile import ProtocolType
+from models.profile import Profile, ProfileSource, ProtocolType, profile_fingerprint
 
 
 def _mock_subscription_response(urlopen_mock, payload: bytes, headers: list[tuple[str, str]] | None = None):
@@ -1718,6 +1718,123 @@ class SingboxEndpointsAndXrayArrayTests(unittest.TestCase):
 
         self.assertEqual(self._converted(from_endpoints), self._converted(from_outbounds))
 
+    @staticmethod
+    def _native_wireguard_endpoint(
+        tag: str,
+        peer_address: str,
+        *,
+        port: int = 51820,
+        public_key: str | None = None,
+        extra_peer: dict | None = None,
+    ) -> dict:
+        peer = {
+            "address": peer_address,
+            "port": port,
+            "public_key": public_key or f"public-{tag}",
+        }
+        if extra_peer is not None:
+            peer.update(extra_peer)
+        return {
+            "type": "wireguard",
+            "tag": tag,
+            "private_key": f"private-{tag}",
+            "address": ["10.0.0.2/32"],
+            "peers": [peer],
+        }
+
+    def test_native_wireguard_endpoint_peers_are_normalized(self) -> None:
+        payload = {
+            "endpoints": [
+                self._native_wireguard_endpoint(
+                    "native-wg",
+                    "1.1.1.1",
+                    public_key="peer-public",
+                    extra_peer={
+                        "allowed_ips": ["0.0.0.0/0", "::/0"],
+                        "reserved": [1, 2, 3],
+                    },
+                )
+            ]
+        }
+
+        classification = classify_subscription_text(json.dumps(payload))
+        self.assertIsInstance(classification, IdentifiedFormat)
+        self.assertIs(classification.match.format, SubscriptionFormat.SINGBOX_JSON)
+
+        profiles, rejected = _parse_profiles_detailed(json.dumps(payload))
+        self.assertEqual(rejected, 0)
+        self.assertEqual(len(profiles), 1)
+        profile = profiles[0]
+        self.assertEqual(profile.name, "native-wg")
+        self.assertIs(profile.protocol, ProtocolType.WIREGUARD)
+        self.assertEqual(profile.config["host"], "1.1.1.1")
+        self.assertEqual(profile.config["server"], "1.1.1.1")
+        self.assertEqual(profile.config["port"], 51820)
+        self.assertEqual(profile.config["server_port"], 51820)
+        self.assertEqual(profile.config["public_key"], "peer-public")
+        self.assertEqual(profile.config["private_key"], "private-native-wg")
+        self.assertEqual(profile.config["address"], ["10.0.0.2/32"])
+        self.assertEqual(profile.config["allowed_ips"], ["0.0.0.0/0", "::/0"])
+        self.assertEqual(profile.config["reserved"], [1, 2, 3])
+
+        direct_profiles, direct_rejected = parse_singbox_json_detailed(payload)
+        self.assertEqual(direct_rejected, 0)
+        self.assertEqual([p.name for p in direct_profiles], ["native-wg"])
+
+    def test_native_wireguard_endpoints_extract_in_order_and_count_unsupported(self) -> None:
+        payload = {
+            "outbounds": [self._singbox_node("vl-1", "vl1.example.com")],
+            "endpoints": [
+                self._native_wireguard_endpoint("wg-1", "wg1.example.com"),
+                {"type": "tailscale", "tag": "ts-1"},
+                self._native_wireguard_endpoint("wg-2", "wg2.example.com", port=51821),
+            ],
+        }
+
+        profiles, rejected = _parse_profiles_detailed(json.dumps(payload))
+
+        self.assertEqual([profile.name for profile in profiles], ["vl-1", "wg-1", "wg-2"])
+        self.assertEqual(
+            [profile.config.get("server") for profile in profiles[1:]],
+            ["wg1.example.com", "wg2.example.com"],
+        )
+        self.assertEqual(rejected, 1)
+
+    def test_native_wireguard_endpoint_rejects_malformed_or_multi_peer_shapes(self) -> None:
+        peer = {"address": "1.1.1.1", "port": 51820, "public_key": "peer-public"}
+        base = {
+            "type": "wireguard",
+            "tag": "wg-bad",
+            "private_key": "private",
+            "address": ["10.0.0.2/32"],
+        }
+        cases = (
+            ("missing peers", base),
+            ("empty peers", {**base, "peers": []}),
+            ("non-list peers", {**base, "peers": "not-a-list"}),
+            ("non-object peer", {**base, "peers": ["not-an-object"]}),
+            ("multi-peer", {**base, "peers": [peer, {**peer, "port": 51821}]}),
+            ("missing peer address", {**base, "peers": [{"port": 51820, "public_key": "k"}]}),
+            ("missing peer port", {**base, "peers": [{"address": "1.1.1.1", "public_key": "k"}]}),
+            ("missing peer public key", {**base, "peers": [{"address": "1.1.1.1", "port": 51820}]}),
+            (
+                "loopback peer address",
+                {**base, "peers": [{**peer, "address": "127.0.0.1"}]},
+            ),
+            ("invalid peer port", {**base, "peers": [{**peer, "port": 70000}]}),
+        )
+        for label, endpoint in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ParseError):
+                    parse_singbox_json_detailed({"endpoints": [endpoint]})
+
+        mixed_payload = {
+            "outbounds": [self._singbox_node("vl-ok", "vl-ok.example.com")],
+            "endpoints": [{**base, "peers": [peer, {**peer, "port": 51821}]}],
+        }
+        with self.assertRaises(ParseError):
+            parse_singbox_json_detailed(mixed_payload)
+
     @patch("parsers.subscription._fetch")
     def test_incomplete_endpoints_candidate_is_reported_and_not_ranked_clean(
         self, fetch_mock
@@ -2164,6 +2281,74 @@ class Sip008ParserTests(unittest.TestCase):
         self.assertEqual(
             [profile.name for profile in profiles],
             ["Remark Name", "stable-second", "host-only.example.com"],
+        )
+
+    def test_sip008_remarks_are_display_only_for_fingerprint_identity(self) -> None:
+        before = self._payload(
+            [self._server(id="stable", remarks="Before", server="ss.example.com")]
+        )
+        after = self._payload(
+            [self._server(id="stable", remarks="After", server="ss.example.com")]
+        )
+        changed_port = self._payload(
+            [
+                self._server(
+                    id="stable",
+                    remarks="After",
+                    server="ss.example.com",
+                    server_port=8389,
+                )
+            ]
+        )
+
+        before_profiles, _ = _parse_profiles_detailed(before)
+        after_profiles, _ = _parse_profiles_detailed(after)
+        changed_profiles, _ = _parse_profiles_detailed(changed_port)
+        before_profile = before_profiles[0]
+        after_profile = after_profiles[0]
+
+        self.assertEqual(before_profile.name, "Before")
+        self.assertEqual(after_profile.name, "After")
+        self.assertEqual(before_profile.config["remarks"], "Before")
+        self.assertEqual(before_profile.config["raw"]["remarks"], "Before")
+        self.assertEqual(after_profile.config["remarks"], "After")
+        self.assertEqual(after_profile.config["raw"]["remarks"], "After")
+        self.assertEqual(
+            profile_fingerprint(before_profile), profile_fingerprint(after_profile)
+        )
+        self.assertNotEqual(
+            profile_fingerprint(after_profile),
+            profile_fingerprint(changed_profiles[0]),
+        )
+
+        generic_before = Profile(
+            id="generic",
+            name="generic",
+            protocol=ProtocolType.SHADOWSOCKS,
+            config={
+                "host": "ss.example.com",
+                "port": 8388,
+                "method": "aes-256-gcm",
+                "password": "secret",
+                "remarks": "Before",
+            },
+            source=ProfileSource.MANUAL,
+        )
+        generic_after = Profile(
+            id="generic",
+            name="generic",
+            protocol=ProtocolType.SHADOWSOCKS,
+            config={
+                "host": "ss.example.com",
+                "port": 8388,
+                "method": "aes-256-gcm",
+                "password": "secret",
+                "remarks": "After",
+            },
+            source=ProfileSource.MANUAL,
+        )
+        self.assertNotEqual(
+            profile_fingerprint(generic_before), profile_fingerprint(generic_after)
         )
 
     def test_sip008_version_2_is_identified_but_rejected_without_partial_profiles(self) -> None:

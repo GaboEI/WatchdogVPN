@@ -120,6 +120,45 @@ def _coerce_xray_array(payload: list[Any]) -> tuple[list[dict[str, Any]], int]:
     return entries, skipped
 
 
+def _normalize_native_wireguard_endpoint(
+    outbound: dict[str, Any], config: dict[str, Any]
+) -> None:
+    """Project a native sing-box WireGuard endpoint peer into profile fields.
+
+    Native endpoints keep the remote target inside ``peers[0]``. The profile
+    schema and runtime driver consume the flat host/port/public-key fields, so
+    a valid single-peer endpoint is normalized here before shared validation.
+    Malformed, empty, or multi-peer endpoint shapes are rejected instead of
+    silently projecting only the first peer.
+    """
+    if "peers" not in outbound:
+        return
+    peers = outbound["peers"]
+    if not isinstance(peers, list) or len(peers) != 1 or not isinstance(peers[0], dict):
+        raise ParseError(
+            "sing-box WireGuard endpoint must contain exactly one peer object"
+        )
+    peer = peers[0]
+    address = peer.get("address")
+    port = peer.get("port")
+    public_key = peer.get("public_key")
+    if not isinstance(address, str) or not address.strip():
+        raise ParseError("sing-box WireGuard endpoint peer requires an address")
+    if port is None:
+        raise ParseError("sing-box WireGuard endpoint peer requires a port")
+    if not isinstance(public_key, str) or not public_key.strip():
+        raise ParseError("sing-box WireGuard endpoint peer requires a public_key")
+    config.setdefault("host", address)
+    config.setdefault("port", port)
+    config.setdefault("server", address)
+    config.setdefault("server_port", port)
+    config.setdefault("public_key", public_key)
+    if "allowed_ips" in peer:
+        config.setdefault("allowed_ips", peer["allowed_ips"])
+    if "reserved" in peer:
+        config.setdefault("reserved", peer["reserved"])
+
+
 def _profile_name(outbound: dict[str, Any], protocol: ProtocolType) -> str:
     for key in ("tag", "name"):
         value = outbound.get(key)
@@ -140,6 +179,8 @@ def _build_profile(outbound: dict[str, Any]) -> Profile | None:
 
     config = {key: value for key, value in outbound.items() if key != "type"}
     config.setdefault("raw", outbound)
+    if protocol is ProtocolType.WIREGUARD:
+        _normalize_native_wireguard_endpoint(outbound, config)
     # Native sing-box configs keep TLS/reality settings nested under "tls".
     # The driver consumes them from top-level keys (pbk/sid/sni/fp), so flatten
     # them here without overriding explicit top-level values. This is additive
@@ -171,7 +212,7 @@ def _build_profile(outbound: dict[str, Any]) -> Profile | None:
                 short_id = reality.get("short_id")
                 if short_id:
                     config["sid"] = short_id
-    name = _profile_name(outbound, protocol)
+    name = _profile_name(config, protocol)
     return Profile(
         id=name,
         name=name,
