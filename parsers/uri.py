@@ -14,6 +14,13 @@ class ParseError(ValueError):
     pass
 
 
+def _urlparse(uri: str):
+    try:
+        return urlparse(uri)
+    except ValueError as exc:
+        raise ParseError("invalid URI syntax") from exc
+
+
 SUPPORTED_SCHEMES = {
     "vless": ProtocolType.VLESS,
     "vmess": ProtocolType.VMESS,
@@ -28,7 +35,7 @@ LOCAL_HOSTNAMES = {"localhost"}
 
 
 def detect_scheme(uri: str) -> str:
-    parsed = urlparse(uri or "")
+    parsed = _urlparse(uri or "")
     scheme = (parsed.scheme or "").lower()
     if scheme not in SUPPORTED_SCHEMES:
         raise ParseError(f"unsupported URI scheme: {scheme or 'missing'}")
@@ -95,7 +102,7 @@ def _normalize_path_authority(parsed, preserve_leading_slash: bool = False):
             rebuilt = f"{rebuilt}?{parsed.query}"
         if parsed.fragment:
             rebuilt = f"{rebuilt}#{parsed.fragment}"
-        return urlparse(rebuilt)
+        return _urlparse(rebuilt)
     if parsed.hostname or not parsed.path.startswith("/") or "@" not in parsed.path:
         return parsed
     authority = parsed.path.lstrip("/")
@@ -106,7 +113,7 @@ def _normalize_path_authority(parsed, preserve_leading_slash: bool = False):
         rebuilt = f"{rebuilt}?{parsed.query}"
     if parsed.fragment:
         rebuilt = f"{rebuilt}#{parsed.fragment}"
-    return urlparse(rebuilt)
+    return _urlparse(rebuilt)
 
 
 def _build_profile(protocol: ProtocolType, parsed, config: dict[str, Any], name: str | None = None) -> Profile:
@@ -136,7 +143,7 @@ def _build_profile(protocol: ProtocolType, parsed, config: dict[str, Any], name:
 
 
 def _parse_vless(uri: str):
-    parsed = urlparse(uri)
+    parsed = _urlparse(uri)
     port = _safe_port(parsed, "VLESS")
     if not parsed.hostname or port is None:
         raise ParseError("VLESS URI requires host and port")
@@ -150,7 +157,7 @@ def _parse_vless(uri: str):
 
 
 def _parse_trojan(uri: str):
-    parsed = _normalize_path_authority(urlparse(uri), preserve_leading_slash=True)
+    parsed = _normalize_path_authority(_urlparse(uri), preserve_leading_slash=True)
     port = _safe_port(parsed, "Trojan")
     if not parsed.hostname or port is None:
         raise ParseError("Trojan URI requires host and port")
@@ -164,7 +171,7 @@ def _parse_trojan(uri: str):
 
 
 def _parse_hysteria2(uri: str):
-    parsed = urlparse(uri)
+    parsed = _urlparse(uri)
     port = _safe_port(parsed, "Hysteria2")
     if not parsed.hostname or port is None:
         raise ParseError("Hysteria2 URI requires host and port")
@@ -178,7 +185,7 @@ def _parse_hysteria2(uri: str):
 
 
 def _parse_tuic(uri: str):
-    parsed = urlparse(uri)
+    parsed = _urlparse(uri)
     port = _safe_port(parsed, "TUIC")
     if not parsed.hostname or port is None:
         raise ParseError("TUIC URI requires host and port")
@@ -192,7 +199,7 @@ def _parse_tuic(uri: str):
 
 
 def _parse_wireguard(uri: str):
-    parsed = urlparse(uri)
+    parsed = _urlparse(uri)
     if not parsed.hostname:
         raise ParseError("WireGuard URI requires host")
     config = _query_dict(parsed)
@@ -210,7 +217,7 @@ def _parse_wireguard(uri: str):
 
 
 def _parse_shadowsocks(uri: str):
-    parsed = urlparse(uri)
+    parsed = _urlparse(uri)
     if not parsed.netloc:
         raise ParseError("Shadowsocks URI requires encoded payload")
 
@@ -243,7 +250,7 @@ def _parse_shadowsocks(uri: str):
 
 
 def _parse_vmess(uri: str):
-    parsed = urlparse(uri)
+    parsed = _urlparse(uri)
     payload = parsed.netloc or parsed.path.lstrip("/")
     if not payload:
         raise ParseError("VMess URI requires payload")

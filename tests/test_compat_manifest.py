@@ -370,6 +370,26 @@ class ManifestValidCasesTests(unittest.TestCase):
         self.assertEqual(manifest["distributions"]["arch"]["release_model"], "rolling")
         self.assertTrue(manifest["certifications"]["cert_rocky_9"]["current"])
 
+    def test_rocky_9_9_is_an_os_release_identifier_of_existing_rocky_9(self) -> None:
+        manifest = load_product()
+        release = manifest["releases"]["rocky_9"]
+        self.assertEqual(
+            release["os_release_version_ids"],
+            [f"9.{minor}" for minor in range(10)],
+        )
+        self.assertEqual(release["distribution"], "rocky")
+        self.assertEqual(release["version"], "9")
+        self.assertEqual(release["policy_state"], "admitted")
+        self.assertEqual(release["evidence_refs"], ["cert_rocky_9"])
+        owners = [
+            release_id
+            for release_id, candidate in manifest["releases"].items()
+            if "9.9" in candidate["os_release_version_ids"]
+        ]
+        self.assertEqual(owners, ["rocky_9"])
+        self.assertNotIn("rocky_9_9", manifest["releases"])
+        self.assertTrue(compat_read.validate_manifest(manifest))
+
     def test_almalinux_9_is_admitted_in_product_manifest(self) -> None:
         """Task 23.7.5.11C Bloque A: almalinux_9 is formally admitted as a
         stable release. Admission is the policy promotion of already-recorded

@@ -14,6 +14,7 @@ from drivers.base import ManagementPathSafetyError
 from drivers.singbox_driver import SingBoxDriver, _flush_systemd_resolved_caches
 from drivers.runtime_paths import OwnedProcess, TCPListenerObservation
 from models.profile import Profile, ProfileSource, ProtocolType
+from parsers.singbox_json import parse_singbox_json
 from parsers.wg_config import parse_wg_config
 from route_chains.runtime import (
     ChainDNSPathStatus,
@@ -372,6 +373,118 @@ class SingBoxDriverConfigTests(unittest.TestCase):
         self.assertEqual(write_mock.call_count, len(cases))
 
     @patch.object(SingBoxDriver, "_write_config")
+    @patch.object(SingBoxDriver, "_outbound_bind_interface", return_value=None)
+    def test_generate_singbox_config_shadowsocks_without_plugin_keeps_exact_outbound(
+        self, bind_mock, write_mock
+    ) -> None:
+        profile = self._profile(
+            ProtocolType.SHADOWSOCKS,
+            id="ss-id",
+            name="ss-node",
+            host="ss.example.com",
+            port=8388,
+            method="aes-128-gcm",
+            password="secret",
+        )
+
+        config = self.driver.generate_singbox_config(profile)
+
+        self.assertEqual(
+            config["outbounds"][0],
+            {
+                "type": "shadowsocks",
+                "tag": "ss-node",
+                "server": "ss.example.com",
+                "server_port": 8388,
+                "method": "aes-128-gcm",
+                "password": "secret",
+            },
+        )
+
+    @patch.object(SingBoxDriver, "_write_config")
+    @patch.object(SingBoxDriver, "_outbound_bind_interface", return_value=None)
+    def test_generate_singbox_config_shadowsocks_emits_supported_plugins(
+        self, bind_mock, write_mock
+    ) -> None:
+        cases = (
+            ("obfs-local", "obfs=http;obfs-host=cdn.example.com"),
+            ("v2ray-plugin", "mode=websocket;tls;host=cdn.example.com;path=/ws"),
+        )
+        for plugin, plugin_opts in cases:
+            with self.subTest(plugin=plugin):
+                profile = self._profile(
+                    ProtocolType.SHADOWSOCKS,
+                    host="ss.example.com",
+                    port=8388,
+                    method="aes-128-gcm",
+                    password="secret",
+                    plugin=plugin,
+                    plugin_opts=plugin_opts,
+                )
+                config = self.driver.generate_singbox_config(profile)
+                outbound = config["outbounds"][0]
+                self.assertEqual(outbound["plugin"], plugin)
+                self.assertEqual(outbound["plugin_opts"], plugin_opts)
+
+    @patch.object(SingBoxDriver, "_write_config")
+    def test_generate_singbox_config_rejects_invalid_shadowsocks_plugins(
+        self, write_mock
+    ) -> None:
+        cases = (
+            ("unsupported plugin", {"plugin": "simple-obfs", "plugin_opts": "plugin-secret"}),
+            ("plugin not string", {"plugin": 1, "plugin_opts": "plugin-secret"}),
+            ("plugin_opts not string", {"plugin": "obfs-local", "plugin_opts": None}),
+            ("missing plugin_opts", {"plugin": "obfs-local"}),
+            ("missing plugin", {"plugin_opts": "plugin-secret"}),
+            ("blank plugin_opts", {"plugin": "v2ray-plugin", "plugin_opts": "   "}),
+        )
+        for label, plugin_config in cases:
+            with self.subTest(case=label):
+                profile = self._profile(
+                    ProtocolType.SHADOWSOCKS,
+                    host="ss.example.com",
+                    port=8388,
+                    method="aes-128-gcm",
+                    password="secret",
+                    **plugin_config,
+                )
+                with self.assertRaises(ValueError) as captured:
+                    self.driver.generate_singbox_config(profile)
+                self.assertNotIn("plugin-secret", str(captured.exception))
+        write_mock.assert_not_called()
+
+    @patch.object(SingBoxDriver, "_write_config")
+    @patch.object(SingBoxDriver, "_outbound_bind_interface", return_value=None)
+    def test_sip008_plugin_fields_reach_singbox_outbound(self, bind_mock, write_mock) -> None:
+        from parsers import parse_sip008_json
+
+        sip008 = json.dumps(
+            {
+                "version": 1,
+                "servers": [
+                    {
+                        "remarks": "obfs-node",
+                        "server": "ss.example.com",
+                        "server_port": 8388,
+                        "method": "aes-256-gcm",
+                        "password": "secret",
+                        "plugin": "obfs-local",
+                        "plugin_opts": "obfs=http;obfs-host=cdn.example.com",
+                    }
+                ],
+            }
+        )
+        profile = parse_sip008_json(sip008)[0]
+
+        config = self.driver.generate_singbox_config(profile)
+
+        outbound = config["outbounds"][0]
+        self.assertEqual(outbound["server"], "ss.example.com")
+        self.assertEqual(outbound["server_port"], 8388)
+        self.assertEqual(outbound["plugin"], "obfs-local")
+        self.assertEqual(outbound["plugin_opts"], "obfs=http;obfs-host=cdn.example.com")
+
+    @patch.object(SingBoxDriver, "_write_config")
     def test_generate_singbox_config_rejects_unsupported(self, write_mock) -> None:
         profile = self._profile(ProtocolType.AMNEZIAWG)
         with self.assertRaises(ValueError):
@@ -538,6 +651,60 @@ class SingBoxDriverConfigTests(unittest.TestCase):
         self.assertEqual(endpoint["peers"][0]["allowed_ips"], ["0.0.0.0/0", "::/0"])
         self.assertEqual(config["route"]["rules"], [{"action": "route", "outbound": endpoint["tag"]}])
         self.assertNotIn("domain_strategy", endpoint)
+
+    @patch.object(SingBoxDriver, "_write_config")
+    @patch.object(SingBoxDriver, "_outbound_bind_interface", return_value=None)
+    def test_generate_singbox_config_wireguard_native_endpoint_preserves_preshared_key(
+        self, bind_mock, write_mock
+    ) -> None:
+        profile = parse_singbox_json(
+            {
+                "endpoints": [
+                    {
+                        "type": "wireguard",
+                        "tag": "wg-psk",
+                        "private_key": "private-key",
+                        "address": ["10.0.0.2/32"],
+                        "peers": [
+                            {
+                                "address": "wg.example.com",
+                                "port": 51820,
+                                "public_key": "public-key",
+                                "pre_shared_key": "peer-preshared",
+                            }
+                        ],
+                    }
+                ]
+            }
+        )[0]
+
+        config = self.driver.generate_singbox_config(profile)
+        endpoint = config["endpoints"][0]
+
+        self.assertEqual(endpoint["type"], "wireguard")
+        self.assertEqual(endpoint["peers"][0]["public_key"], "public-key")
+        self.assertEqual(endpoint["peers"][0]["pre_shared_key"], "peer-preshared")
+
+    @patch.object(SingBoxDriver, "_write_config")
+    @patch.object(SingBoxDriver, "_outbound_bind_interface", return_value=None)
+    def test_generate_singbox_config_wireguard_omits_absent_preshared_key(
+        self, bind_mock, write_mock
+    ) -> None:
+        profile = parse_wg_config(
+            """
+            [Interface]
+            PrivateKey = private-key
+            Address = 10.0.0.2/32
+
+            [Peer]
+            PublicKey = public-key
+            Endpoint = wg.example.com:51820
+            AllowedIPs = 0.0.0.0/0, ::/0
+            """
+        )
+
+        config = self.driver.generate_singbox_config(profile)
+        self.assertNotIn("pre_shared_key", config["endpoints"][0]["peers"][0])
 
     @patch.object(SingBoxDriver, "_write_config")
     @patch.object(SingBoxDriver, "_outbound_bind_interface", return_value=None)
