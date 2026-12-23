@@ -96,5 +96,53 @@ class RunMatrixCliTests(unittest.TestCase):
             self.assertEqual(raw[0]["pull"]["status"], "runtime_error")
 
 
+class CompatL2WorkflowTriggerTests(unittest.TestCase):
+    WORKFLOW = (
+        Path(__file__).resolve().parents[1] / ".github" / "workflows" / "compat-l2-matrix.yml"
+    )
+
+    def _trigger_branches(self, event: str) -> list[str]:
+        lines = self.WORKFLOW.read_text(encoding="utf-8").splitlines()
+        header = f"  {event}:"
+        self.assertIn(header, lines)
+        start = lines.index(header) + 1
+        branches_header = None
+        for index in range(start, len(lines)):
+            line = lines[index]
+            if line and not line.startswith(" "):
+                break
+            if line.strip() == "branches:":
+                branches_header = index
+                break
+        self.assertIsNotNone(branches_header, f"missing branches for {event}")
+        branches: list[str] = []
+        for line in lines[branches_header + 1 :]:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not stripped.startswith("- "):
+                break
+            branches.append(stripped[2:].strip())
+        return branches
+
+    def test_pull_request_to_main_runs_l2_and_preserves_existing_triggers(self) -> None:
+        pull_request_branches = self._trigger_branches("pull_request")
+        push_branches = self._trigger_branches("push")
+
+        self.assertIn("main", pull_request_branches)
+        existing_pull_request_branches = {
+            "phase-23-7-5-compatibility-contract",
+            "phase-23-7-5-11B-arch-cachyos",
+            "phase-23-7-5-11C-rpm",
+            "phase-23-7-5-11D-opensuse",
+            "phase-23-7-5-11E-kali",
+            "phase-23-7-5-11G-pop-os",
+            "phase-23-7-5-11H-manjaro",
+            "phase-23-7-5-11F-centos-stream",
+        }
+        self.assertTrue(existing_pull_request_branches.issubset(pull_request_branches))
+        self.assertIn("phase-23-7-6-provider-format-support", push_branches)
+
+
 if __name__ == "__main__":
     unittest.main()

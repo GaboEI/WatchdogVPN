@@ -18,6 +18,7 @@ on:
       - phase-23-7-6-provider-format-support
   pull_request:
     branches:
+      - main
       - phase-23-7-5-compatibility-contract
       - phase-23-7-5-11B-arch-cachyos
       - phase-23-7-5-11C-rpm
